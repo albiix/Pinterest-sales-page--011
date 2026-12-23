@@ -1,0 +1,208 @@
+{
+  "entities": {
+    "Category": {
+      "title": "Category",
+      "description": "Cookbook collection category",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "^[a-z0-9-]+$" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 280 },
+        "accentColor": { "type": "string", "minLength": 4, "maxLength": 20, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "sortOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "description", "accentColor", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Individual digital cookbook eBook or multi-book bundle",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-z0-9-]+$" },
+        "subtitle": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2500 },
+        "author": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "productType": { "type": "string", "enum": ["ebook", "bundle"], "maxLength": 16 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "categoryName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "priceInr": { "type": "integer" },
+        "compareAtInr": { "type": "integer" },
+        "coverImage": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "previewImages": { "type": "array" },
+        "accentHex": { "type": "string", "minLength": 4, "maxLength": 20, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "pages": { "type": "integer" },
+        "recipeCount": { "type": "integer" },
+        "edition": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fileSizeLabel": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "storagePdfKey": { "type": "string", "maxLength": 200 },
+        "bundleProductIds": { "type": "array" },
+        "published": { "type": "boolean" },
+        "featured": { "type": "boolean" },
+        "tableOfContents": { "type": "array" },
+        "sampleRecipes": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title", "slug", "subtitle", "description", "author", "productType",
+        "categoryId", "categoryName", "priceInr", "compareAtInr", "coverImage",
+        "previewImages", "accentHex", "pages", "recipeCount", "edition",
+        "fileName", "fileSizeLabel", "storagePdfKey", "bundleProductIds",
+        "published", "featured", "tableOfContents", "sampleRecipes",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "BundleItem": {
+      "title": "BundleItem",
+      "description": "Relational link between a bundle product and an included individual eBook",
+      "type": "object",
+      "properties": {
+        "bundleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "sortOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bundleId", "productId", "sortOrder", "createdAt"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Promotional discount coupon",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_-]+$" },
+        "discountType": { "type": "string", "enum": ["percent", "fixed"], "maxLength": 16 },
+        "discountValue": { "type": "integer" },
+        "minOrderInr": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "discountType", "discountValue", "minOrderInr", "active", "description", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Customer account profile",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "photoURL", "createdAt", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Verified digital cookbook purchase order",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "productIds": { "type": "array" },
+        "itemTitles": { "type": "array" },
+        "itemCount": { "type": "integer" },
+        "subtotalInr": { "type": "integer" },
+        "discountInr": { "type": "integer" },
+        "couponCode": { "type": "string", "maxLength": 32 },
+        "totalInr": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["INR"], "maxLength": 10 },
+        "status": { "type": "string", "enum": ["paid", "pending", "refunded"], "maxLength": 20 },
+        "paymentProvider": { "type": "string", "enum": ["razorpay", "razorpay_test"], "maxLength": 24 },
+        "razorpayOrderId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "razorpayPaymentId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "razorpaySignatureVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderNumber", "userId", "customerName", "customerEmail",
+        "productIds", "itemTitles", "itemCount", "subtotalInr",
+        "discountInr", "couponCode", "totalInr", "currency", "status",
+        "paymentProvider", "razorpayOrderId", "razorpayPaymentId",
+        "razorpaySignatureVerified", "createdAt", "updatedAt"
+      ]
+    },
+    "DownloadLog": {
+      "title": "DownloadLog",
+      "description": "Audit log of verified PDF downloads",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "productId", "userId", "fileName", "createdAt"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Storefront configuration settings",
+      "type": "object",
+      "properties": {
+        "announcementEnabled": { "type": "boolean" },
+        "announcementText": { "type": "string", "maxLength": 160 },
+        "supportEmail": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["announcementEnabled", "announcementText", "supportEmail", "updatedAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Explicit admin authorization record",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Publicly readable cookbook categories managed by admins"
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Individual eBooks and Bundle products"
+    },
+    "/bundle_items/{bundleItemId}": {
+      "schema": { "$ref": "#/entities/BundleItem" },
+      "description": "Relational mapping of bundles to included individual eBooks"
+    },
+    "/coupons/{couponId}": {
+      "schema": { "$ref": "#/entities/Coupon" },
+      "description": "Discount coupons validated on checkout"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Customer profiles isolated by UID and admin access"
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer orders and digital entitlements"
+    },
+    "/downloads/{downloadId}": {
+      "schema": { "$ref": "#/entities/DownloadLog" },
+      "description": "Customer PDF download audit events"
+    },
+    "/store_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Storefront announcement and general settings"
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Admin role grants"
+    }
+  }
+}
