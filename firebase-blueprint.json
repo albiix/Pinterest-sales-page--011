@@ -17,7 +17,7 @@
     },
     "Product": {
       "title": "Product",
-      "description": "Individual digital cookbook eBook or multi-book bundle",
+      "description": "Digital cookbook eBook or multi-book bundle",
       "type": "object",
       "properties": {
         "title": { "type": "string", "minLength": 1, "maxLength": 120 },
@@ -48,12 +48,10 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "title", "slug", "subtitle", "description", "author", "productType",
+        "title", "slug", "subtitle", "description", "author",
         "categoryId", "categoryName", "priceInr", "compareAtInr", "coverImage",
-        "previewImages", "accentHex", "pages", "recipeCount", "edition",
-        "fileName", "fileSizeLabel", "storagePdfKey", "bundleProductIds",
-        "published", "featured", "tableOfContents", "sampleRecipes",
-        "createdAt", "updatedAt"
+        "accentHex", "pages", "recipeCount", "edition", "fileName", "fileSizeLabel",
+        "published", "featured", "tableOfContents", "sampleRecipes", "createdAt", "updatedAt"
       ]
     },
     "BundleItem": {
@@ -70,11 +68,11 @@
     },
     "Coupon": {
       "title": "Coupon",
-      "description": "Promotional discount coupon",
+      "description": "Discount coupon code validated server-side",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_-]+$" },
-        "discountType": { "type": "string", "enum": ["percent", "fixed"], "maxLength": 16 },
+        "discountType": { "type": "string", "enum": ["percent", "fixed"] },
         "discountValue": { "type": "integer" },
         "minOrderInr": { "type": "integer" },
         "active": { "type": "boolean" },
@@ -86,25 +84,25 @@
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Customer account profile",
+      "description": "Customer profile record",
       "type": "object",
       "properties": {
-        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "email": { "type": "string", "format": "email", "maxLength": 160 },
-        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["uid", "displayName", "email", "photoURL", "createdAt", "updatedAt"]
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
     },
     "Order": {
       "title": "Order",
-      "description": "Verified digital cookbook purchase order",
+      "description": "Verified Razorpay digital cookbook order",
       "type": "object",
       "properties": {
-        "orderNumber": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[A-Z0-9-]+$" },
-        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "customerEmail": { "type": "string", "format": "email", "maxLength": 160 },
         "productIds": { "type": "array" },
@@ -114,11 +112,12 @@
         "discountInr": { "type": "integer" },
         "couponCode": { "type": "string", "maxLength": 32 },
         "totalInr": { "type": "integer" },
-        "currency": { "type": "string", "enum": ["INR"], "maxLength": 10 },
-        "status": { "type": "string", "enum": ["paid", "pending", "refunded"], "maxLength": 20 },
-        "paymentProvider": { "type": "string", "enum": ["razorpay", "razorpay_test"], "maxLength": 24 },
-        "razorpayOrderId": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "razorpayPaymentId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "currency": { "type": "string", "enum": ["INR", "USD", "GBP", "EUR", "AED", "CAD", "AUD", "SGD"] },
+        "chargedAmountMinor": { "type": "integer" },
+        "status": { "type": "string", "enum": ["paid", "pending", "refunded"] },
+        "paymentProvider": { "type": "string", "enum": ["razorpay", "razorpay_test"] },
+        "razorpayOrderId": { "type": "string", "maxLength": 80 },
+        "razorpayPaymentId": { "type": "string", "maxLength": 80 },
         "razorpaySignatureVerified": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -126,14 +125,14 @@
       "required": [
         "orderNumber", "userId", "customerName", "customerEmail",
         "productIds", "itemTitles", "itemCount", "subtotalInr",
-        "discountInr", "couponCode", "totalInr", "currency", "status",
-        "paymentProvider", "razorpayOrderId", "razorpayPaymentId",
-        "razorpaySignatureVerified", "createdAt", "updatedAt"
+        "discountInr", "couponCode", "totalInr", "currency",
+        "status", "paymentProvider", "razorpayOrderId",
+        "razorpayPaymentId", "razorpaySignatureVerified", "createdAt", "updatedAt"
       ]
     },
     "DownloadLog": {
       "title": "DownloadLog",
-      "description": "Audit log of verified PDF downloads",
+      "description": "Audit log for authorized PDF downloads",
       "type": "object",
       "properties": {
         "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -174,7 +173,7 @@
     },
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
-      "description": "Individual eBooks and Bundle products"
+      "description": "Publicly readable cookbook and bundle metadata"
     },
     "/bundle_items/{bundleItemId}": {
       "schema": { "$ref": "#/entities/BundleItem" },
@@ -182,19 +181,19 @@
     },
     "/coupons/{couponId}": {
       "schema": { "$ref": "#/entities/Coupon" },
-      "description": "Discount coupons validated on checkout"
+      "description": "Discount coupons managed by admins"
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Customer profiles isolated by UID and admin access"
+      "description": "Customer profiles visible to admins"
     },
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/Order" },
-      "description": "Customer orders and digital entitlements"
+      "description": "Paid digital orders from Razorpay guest checkout"
     },
     "/downloads/{downloadId}": {
       "schema": { "$ref": "#/entities/DownloadLog" },
-      "description": "Customer PDF download audit events"
+      "description": "Download audit log visible to admins"
     },
     "/store_settings/{settingId}": {
       "schema": { "$ref": "#/entities/StoreSettings" },

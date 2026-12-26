@@ -3,6 +3,7 @@ import { Search, SlidersHorizontal, X } from 'lucide-react';
 import type { CategoryRecord, ProductRecord } from '../lib/schemas.ts';
 import { getMillis } from '../lib/store.ts';
 import { cn } from '../lib/utils.ts';
+import { useCurrency } from './CurrencyProvider.tsx';
 import { ProductCard } from './ProductCard.tsx';
 import { Button, Input } from './ui/primitives.tsx';
 
@@ -17,7 +18,8 @@ interface ShopCatalogPageProps {
   initialCategorySlug?: string;
   initialSearchQuery?: string;
   cartIds: string[];
-  ownedIds: Set<string>;
+  ownedIds: string[];
+  downloadingId: string | null;
   onOpenProduct: (slug: string) => void;
   onAddToCart: (product: ProductRecord) => void;
   onOpenCart: () => void;
@@ -34,11 +36,13 @@ export function ShopCatalogPage({
   initialSearchQuery = '',
   cartIds,
   ownedIds,
+  downloadingId,
   onOpenProduct,
   onAddToCart,
   onOpenCart,
   onDownload,
 }: ShopCatalogPageProps) {
+  const { formatFromInr } = useCurrency();
   const [typeFilter, setTypeFilter] = useState<ProductTypeFilter>(
     mode === 'bundles' ? 'bundle' : 'all'
   );
@@ -112,7 +116,7 @@ export function ShopCatalogPage({
           </h1>
           <p className="mt-1 text-sm text-[#575550]">
             {mode === 'bundles'
-              ? 'Save on multi-book collections. Each purchase unlocks all included PDFs.'
+              ? 'Save on multi-book collections with instant PDF download for every included edition.'
               : 'Individual digital cookbooks and curated recipe collections.'}
           </p>
         </div>
@@ -151,7 +155,6 @@ export function ShopCatalogPage({
         )}
       >
         <div className="flex flex-wrap items-center justify-between gap-4">
-          {/* Product Type Tabs */}
           {mode !== 'bundles' ? (
             <div className="flex flex-wrap items-center gap-1.5">
               {(
@@ -185,7 +188,6 @@ export function ShopCatalogPage({
             </span>
           )}
 
-          {/* Category, Price, Sort Selectors */}
           <div className="flex flex-wrap items-center gap-2.5">
             <select
               value={categoryFilter}
@@ -214,9 +216,9 @@ export function ShopCatalogPage({
               className="min-h-[40px] rounded-lg border border-[#DDD9D0] bg-white px-3 text-xs font-medium text-[#1C1B19]"
             >
               <option value="all">All prices</option>
-              <option value="under-500">Under ₹500</option>
-              <option value="500-700">₹500 – ₹700</option>
-              <option value="over-700">Over ₹700</option>
+              <option value="under-500">Under {formatFromInr(500)}</option>
+              <option value="500-700">{formatFromInr(500)} – {formatFromInr(700)}</option>
+              <option value="over-700">Over {formatFromInr(700)}</option>
             </select>
 
             <select
@@ -248,7 +250,6 @@ export function ShopCatalogPage({
         </div>
       </div>
 
-      {/* Product Grid or Empty State */}
       {visibleProducts.length === 0 ? (
         <div className="rounded-xl border border-[#E4E1DA] bg-white p-12 text-center">
           <p className="text-lg font-semibold text-[#1C1B19]">No matching products</p>
@@ -267,7 +268,8 @@ export function ShopCatalogPage({
                 key={product.id}
                 product={product}
                 inCart={cartIds.includes(product.id)}
-                isOwned={ownedIds.has(product.id)}
+                isOwned={ownedIds.includes(product.id)}
+                downloadingId={downloadingId}
                 onOpenProduct={onOpenProduct}
                 onAddToCart={onAddToCart}
                 onOpenCart={onOpenCart}

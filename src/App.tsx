@@ -6,13 +6,14 @@ import {
   Layers,
   Search,
   ShoppingBag,
-  ShoppingCart,
   X,
 } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer.tsx';
+import { useCurrency } from './components/CurrencyProvider.tsx';
 import { ProductCard } from './components/ProductCard.tsx';
 import { ProductDetailPage } from './components/ProductDetailPage.tsx';
+import { PurchaseSuccessPage } from './components/PurchaseSuccessPage.tsx';
 import { ShopCatalogPage } from './components/ShopCatalogPage.tsx';
 import { Button, Input } from './components/ui/primitives.tsx';
 import { DEFAULT_STORE_SETTINGS, HERO_IMAGE_PATH } from './data/seedCatalog.ts';
@@ -30,12 +31,13 @@ import {
   isUserAdmin,
   requestSignedDownload,
 } from './lib/store.ts';
-import { cn, formatInr } from './lib/utils.ts';
+import { cn } from './lib/utils.ts';
 
 const CART_STORAGE_KEY = 'food_nest_cart_ids_v2';
 const RECEIPTS_STORAGE_KEY = 'food_nest_guest_receipts_v1';
 
 export default function App() {
+  const { formatFromInr } = useCurrency();
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
   const [adminUser, setAdminUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -45,6 +47,25 @@ export default function App() {
   const [storeSettings, setStoreSettings] = useState<StoreSettingsRecord>(DEFAULT_STORE_SETTINGS);
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [announcementDismissed, setAnnouncementDismissed] = useState(false);
+
+  const [shopCategorySlug, setShopCategorySlug] = useState<string>('all');
+  const [headerSearchOpen, setHeaderSearchOpen] = useState(false);
+  const [headerSearchText, setHeaderSearchText] = useState('');
+  const [cartOpen, setCartOpen] = useState(false);
+  const [cartNotice, setCartNotice] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [latestReceipt, setLatestReceipt] = useState<GuestReceiptRecord | null>(null);
+  const [autoDownloadOrderNumber, setAutoDownloadOrderNumber] = useState<string | null>(null);
+
+  const [cartIds, setCartIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(CART_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
 
   const [guestReceipts, setGuestReceipts] = useState<GuestReceiptRecord[]>(() => {
     try {
@@ -56,33 +77,21 @@ export default function App() {
     }
   });
 
-  const [shopCategorySlug, setShopCategorySlug] = useState<string>('all');
-  const [headerSearchOpen, setHeaderSearchOpen] = useState(false);
-  const [headerSearchText, setHeaderSearchText] = useState('');
-  const [cartNotice, setCartNotice] = useState<string | null>(null);
-
-  const [cartIds, setCartIds] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(CART_STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
-    } catch {
-      return [];
-    }
-  });
-  const [cartOpen, setCartOpen] = useState(false);
-
   const navigate = useCallback((nextPath: string) => {
-    const normalized = nextPath.startsWith('/') ? nextPath : `/${nextPath}`;
-    if (window.location.pathname !== normalized) {
-      window.history.pushState({}, '', normalized);
+    const [pathOnly] = nextPath.split('?');
+    const normalizedPath = pathOnly.startsWith('/') ? pathOnly : `/${pathOnly}`;
+    if (window.location.pathname !== normalizedPath) {
+      window.history.pushState({}, '', normalizedPath);
     }
-    setPathname(normalized);
+    setPathname(normalizedPath);
+    setCartNotice(null);
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
 
   useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname || '/');
+    const onPopState = () => {
+      setPathname(window.location.pathname || '/');
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -97,7 +106,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(RECEIPTS_STORAGE_KEY, JSON.stringify(guestReceipts));
+      localStorage.setItem(RECEIPTS_STORAGE_KEY, JSON.stringify(guestReceipts.slice(0, 20)));
     } catch {
       // Ignore storage quota errors
     }
@@ -131,6 +140,26 @@ export default function App() {
     return unsubscribe;
   }, []);
 
+  // Route matching
+  const isStudioRoute = pathname.startsWith('/studio');
+  const isSuccessRoute = pathname === '/purchase-success' || pathname === '/success';
+  const productMatch = pathname.match(/^\/products\/([^/]+)$/);
+  const matchedProduct = productMatch
+    ? products.find((p) => p.slug === productMatch[1] || p.id === productMatch[1]) || null
+    : null;
+  const isProductDetailRoute = Boolean(productMatch);
+
+  // Dynamic robots meta for private/utility routes
+  useEffect(() => {
+    let robotsMeta = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
+    if (!robotsMeta) {
+      robotsMeta = document.createElement('meta');
+      robotsMeta.name = 'robots';
+      document.head.appendChild(robotsMeta);
+    }
+    robotsMeta.content = isStudioRoute || isSuccessRoute ? 'noindex, nofollow' : 'index, follow';
+  }, [isStudioRoute, isSuccessRoute]);
+
   const handleAdminSignIn = async (): Promise<string | null> => {
     try {
       await signInWithPopup(auth, googleProvider);
@@ -154,81 +183,114 @@ export default function App() {
     await signOut(auth).catch(() => undefined);
   };
 
-  const cartItems = useMemo(
-    () =>
-      cartIds
-        .map((id) => products.find((p) => p.id === id))
-        .filter((p): p is ProductRecord => Boolean(p)),
-    [cartIds, products]
-  );
-
-  // Owned products from local verified checkout receipts on this device
-  const ownedReceiptMap = useMemo(() => {
-    const map = new Map<string, GuestReceiptRecord>();
+  // Expand owned product IDs from local guest receipts (including bundle children)
+  const ownedIds = useMemo(() => {
+    const owned = new Set<string>();
     for (const receipt of guestReceipts) {
       for (const pid of receipt.productIds) {
-        if (!map.has(pid)) map.set(pid, receipt);
+        owned.add(pid);
         const prod = products.find((p) => p.id === pid);
         if (prod?.productType === 'bundle') {
-          for (const childId of prod.bundleProductIds) {
-            if (!map.has(childId)) map.set(childId, receipt);
-          }
+          prod.bundleProductIds.forEach((cid) => owned.add(cid));
         }
       }
     }
-    return map;
+    return Array.from(owned);
   }, [guestReceipts, products]);
 
-  const ownedIds = useMemo(
-    () => new Set(ownedReceiptMap.keys()),
-    [ownedReceiptMap]
+  const cartProducts = useMemo(
+    () =>
+      cartIds
+        .map((id) => products.find((p) => p.id === id))
+        .filter((p): p is ProductRecord => Boolean(p && p.published)),
+    [cartIds, products]
   );
 
-  const handleAddToCart = (product: ProductRecord, openAfter = true) => {
+  const handleAddToCart = (product: ProductRecord) => {
     setCartNotice(null);
-
     if (cartIds.includes(product.id)) {
-      if (openAfter) setCartOpen(true);
+      setCartOpen(true);
       return;
     }
 
+    // Prevent adding an individual book if a bundle containing it is already in the cart
     if (product.productType === 'ebook') {
-      const parentBundle = cartItems.find(
-        (c) => c.productType === 'bundle' && c.bundleProductIds.includes(product.id)
+      const parentBundle = cartProducts.find(
+        (p) => p.productType === 'bundle' && p.bundleProductIds.includes(product.id)
       );
       if (parentBundle) {
-        setCartNotice(`"${product.title}" is already included in "${parentBundle.title}" in your cart.`);
-        if (openAfter) setCartOpen(true);
+        setCartNotice(
+          `"${product.title}" is already included inside "${parentBundle.title}" in your cart.`
+        );
         return;
       }
-      setCartIds((prev) => [...prev, product.id]);
-    } else {
-      const redundantIds = new Set(product.bundleProductIds);
-      setCartIds((prev) => [
-        ...prev.filter((id) => !redundantIds.has(id)),
-        product.id,
-      ]);
     }
 
-    if (openAfter) setCartOpen(true);
+    // If adding a bundle, automatically drop any individual books already inside it
+    if (product.productType === 'bundle') {
+      const includedSet = new Set(product.bundleProductIds);
+      const removedTitles = cartProducts
+        .filter((p) => p.productType === 'ebook' && includedSet.has(p.id))
+        .map((p) => p.title);
+      setCartIds((prev) => [
+        ...prev.filter((id) => !includedSet.has(id)),
+        product.id,
+      ]);
+      if (removedTitles.length > 0) {
+        setCartNotice(
+          `Added bundle and removed duplicate book${removedTitles.length > 1 ? 's' : ''}: ${removedTitles.join(', ')}.`
+        );
+      }
+      return;
+    }
+
+    setCartIds((prev) => [...prev, product.id]);
   };
 
   const handleBuyNow = (product: ProductRecord) => {
-    handleAddToCart(product, true);
+    handleAddToCart(product);
+    setCartOpen(true);
   };
 
   const handleRemoveFromCart = (productId: string) => {
     setCartIds((prev) => prev.filter((id) => id !== productId));
-    setCartNotice(null);
   };
 
-  const handleDownloadProduct = async (product: ProductRecord) => {
-    const receipt = ownedReceiptMap.get(product.id);
-    if (!receipt) {
+  const handleClearCart = () => {
+    setCartIds([]);
+  };
+
+  const handleOrderCompleted = (receipt: GuestReceiptRecord) => {
+    setGuestReceipts((prev) => [receipt, ...prev]);
+    setLatestReceipt(receipt);
+    setAutoDownloadOrderNumber(receipt.orderNumber);
+    setCartOpen(false);
+    navigate('/purchase-success');
+  };
+
+  const handleDownloadOwned = async (product: ProductRecord) => {
+    const matchingReceipt = guestReceipts.find((r) => {
+      if (r.productIds.includes(product.id)) return true;
+      return r.productIds.some((pid) => {
+        const parent = products.find((p) => p.id === pid);
+        return parent?.productType === 'bundle' && parent.bundleProductIds.includes(product.id);
+      });
+    });
+
+    if (!matchingReceipt) {
       setCartOpen(true);
       return;
     }
-    await requestSignedDownload(receipt.receiptToken, receipt.orderId, product);
+
+    setDownloadingId(product.id);
+    setCartNotice(null);
+    try {
+      await requestSignedDownload(matchingReceipt.receiptToken, matchingReceipt.orderId, product);
+    } catch (err) {
+      setCartNotice(err instanceof Error ? err.message : 'Could not download PDF right now.');
+    } finally {
+      setDownloadingId(null);
+    }
   };
 
   const publishedProducts = useMemo(
@@ -256,14 +318,6 @@ export default function App() {
         .slice(0, 3),
     [publishedProducts]
   );
-
-  // Route matching
-  const isStudioRoute = pathname.startsWith('/studio');
-  const productMatch = pathname.match(/^\/products\/([^/]+)$/);
-  const matchedProduct = productMatch
-    ? products.find((p) => p.slug === productMatch[1] || p.id === productMatch[1]) || null
-    : null;
-  const isProductDetailRoute = Boolean(productMatch);
 
   if (isStudioRoute) {
     return (
@@ -324,7 +378,6 @@ export default function App() {
             food nest.
           </button>
 
-          {/* Desktop Navigation (No user account or sign-in options) */}
           <nav className="hidden items-center gap-7 text-sm font-medium text-[#575550] md:flex">
             <button
               type="button"
@@ -361,7 +414,7 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Header Actions: Search & Cart */}
+          {/* Header Actions: Search & Cart (no customer account/sign-in) */}
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
@@ -374,12 +427,12 @@ export default function App() {
 
             <Button
               onClick={() => setCartOpen(true)}
-              variant="default"
+              variant={cartProducts.length > 0 ? 'accent' : 'outline'}
               size="sm"
               className="min-h-[40px] px-3.5"
             >
-              <ShoppingCart className="h-4 w-4" />
-              <span>Cart ({cartItems.length})</span>
+              <ShoppingBag className="h-4 w-4" />
+              <span>Cart ({cartProducts.length})</span>
             </Button>
           </div>
         </div>
@@ -411,12 +464,15 @@ export default function App() {
       </header>
 
       {cartNotice ? (
-        <div className="border-b border-[#E4E1DA] bg-[#F8F6F1] px-4 py-2 text-center text-xs text-[#1C1B19]">
+        <div
+          role="status"
+          className="border-b border-[#E4E1DA] bg-[#F8F6F1] px-4 py-2.5 text-center text-sm text-[#1C1B19]"
+        >
           <span>{cartNotice}</span>
           <button
             type="button"
             onClick={() => setCartNotice(null)}
-            className="ml-3 underline cursor-pointer"
+            className="ml-3 text-xs font-medium underline cursor-pointer"
           >
             Dismiss
           </button>
@@ -425,19 +481,29 @@ export default function App() {
 
       {/* Main Page View */}
       <main className={cn(!isProductDetailRoute && 'pb-20 md:pb-0')}>
-        {isProductDetailRoute ? (
+        {isSuccessRoute ? (
+          <PurchaseSuccessPage
+            receipt={latestReceipt || guestReceipts[0] || null}
+            allProducts={products}
+            autoDownloadOrderNumber={autoDownloadOrderNumber}
+            onAutoDownloadConsumed={() => setAutoDownloadOrderNumber(null)}
+            onNavigateShop={() => navigate('/shop')}
+            onNavigateHome={() => navigate('/')}
+          />
+        ) : isProductDetailRoute ? (
           <ProductDetailPage
             product={matchedProduct}
             allProducts={products}
             cartIds={cartIds}
             ownedIds={ownedIds}
+            downloadingId={downloadingId}
             onNavigateHome={() => navigate('/')}
             onNavigateShop={() => navigate('/shop')}
             onOpenProduct={(slug) => navigate(`/products/${slug}`)}
-            onAddToCart={(p) => handleAddToCart(p, true)}
+            onAddToCart={handleAddToCart}
             onBuyNow={handleBuyNow}
             onOpenCart={() => setCartOpen(true)}
-            onDownload={handleDownloadProduct}
+            onDownload={handleDownloadOwned}
           />
         ) : pathname === '/shop' ? (
           <ShopCatalogPage
@@ -448,10 +514,11 @@ export default function App() {
             initialSearchQuery={headerSearchText}
             cartIds={cartIds}
             ownedIds={ownedIds}
+            downloadingId={downloadingId}
             onOpenProduct={(slug) => navigate(`/products/${slug}`)}
-            onAddToCart={(p) => handleAddToCart(p, true)}
+            onAddToCart={handleAddToCart}
             onOpenCart={() => setCartOpen(true)}
-            onDownload={handleDownloadProduct}
+            onDownload={handleDownloadOwned}
           />
         ) : pathname === '/bundles' ? (
           <ShopCatalogPage
@@ -460,10 +527,11 @@ export default function App() {
             categories={categories}
             cartIds={cartIds}
             ownedIds={ownedIds}
+            downloadingId={downloadingId}
             onOpenProduct={(slug) => navigate(`/products/${slug}`)}
-            onAddToCart={(p) => handleAddToCart(p, true)}
+            onAddToCart={handleAddToCart}
             onOpenCart={() => setCartOpen(true)}
-            onDownload={handleDownloadProduct}
+            onDownload={handleDownloadOwned}
           />
         ) : (
           /* HOMEPAGE */
@@ -479,7 +547,7 @@ export default function App() {
                     Find your next favourite recipe.
                   </h1>
                   <p className="max-w-md text-sm leading-relaxed text-[#575550] sm:text-base">
-                    Explore digital recipe books and curated collections.
+                    Explore digital recipe books and curated collections with instant PDF download.
                   </p>
                   <div className="pt-1">
                     <Button
@@ -548,7 +616,7 @@ export default function App() {
               <div className="mb-6 flex items-center justify-between">
                 <div>
                   <h2 className="text-xl font-semibold text-[#1C1B19]">Popular books</h2>
-                  <p className="text-sm text-[#575550]">Individual books ready for digital download.</p>
+                  <p className="text-sm text-[#575550]">Individual books ready for instant PDF download.</p>
                 </div>
                 <button
                   type="button"
@@ -572,11 +640,12 @@ export default function App() {
                       key={book.id}
                       product={book}
                       inCart={cartIds.includes(book.id)}
-                      isOwned={ownedIds.has(book.id)}
+                      isOwned={ownedIds.includes(book.id)}
+                      downloadingId={downloadingId}
                       onOpenProduct={(slug) => navigate(`/products/${slug}`)}
-                      onAddToCart={(p) => handleAddToCart(p, true)}
+                      onAddToCart={handleAddToCart}
                       onOpenCart={() => setCartOpen(true)}
-                      onDownload={handleDownloadProduct}
+                      onDownload={handleDownloadOwned}
                     />
                   ))}
                 </div>
@@ -606,7 +675,7 @@ export default function App() {
                   <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                     {bundleOffers.map((bundle) => {
                       const inCart = cartIds.includes(bundle.id);
-                      const isOwned = ownedIds.has(bundle.id);
+                      const isOwned = ownedIds.includes(bundle.id);
                       return (
                         <article
                           key={bundle.id}
@@ -646,11 +715,11 @@ export default function App() {
                             <div className="flex items-center justify-between gap-3 border-t border-[#ECE9E2] pt-3">
                               <div className="flex items-baseline gap-2">
                                 <span className="font-mono text-base font-semibold tabular-nums">
-                                  {formatInr(bundle.priceInr)}
+                                  {formatFromInr(bundle.priceInr)}
                                 </span>
                                 {bundle.compareAtInr > bundle.priceInr ? (
                                   <span className="font-mono text-xs tabular-nums text-[#8A8780] line-through">
-                                    {formatInr(bundle.compareAtInr)}
+                                    {formatFromInr(bundle.compareAtInr)}
                                   </span>
                                 ) : null}
                               </div>
@@ -658,10 +727,10 @@ export default function App() {
                               {isOwned ? (
                                 <Button
                                   size="sm"
-                                  variant="secondary"
-                                  onClick={() => navigate(`/products/${bundle.slug}`)}
+                                  variant="outline"
+                                  onClick={() => handleDownloadOwned(bundle)}
                                 >
-                                  Purchased
+                                  Download
                                 </Button>
                               ) : inCart ? (
                                 <Button
@@ -669,15 +738,15 @@ export default function App() {
                                   variant="outline"
                                   onClick={() => setCartOpen(true)}
                                 >
-                                  In cart
+                                  View cart
                                 </Button>
                               ) : (
                                 <Button
                                   size="sm"
                                   variant="accent"
-                                  onClick={() => handleAddToCart(bundle, true)}
+                                  onClick={() => handleBuyNow(bundle)}
                                 >
-                                  Add to cart
+                                  Buy bundle
                                 </Button>
                               )}
                             </div>
@@ -708,11 +777,12 @@ export default function App() {
                     key={item.id}
                     product={item}
                     inCart={cartIds.includes(item.id)}
-                    isOwned={ownedIds.has(item.id)}
+                    isOwned={ownedIds.includes(item.id)}
+                    downloadingId={downloadingId}
                     onOpenProduct={(slug) => navigate(`/products/${slug}`)}
-                    onAddToCart={(p) => handleAddToCart(p, true)}
+                    onAddToCart={handleAddToCart}
                     onOpenCart={() => setCartOpen(true)}
-                    onDownload={handleDownloadProduct}
+                    onDownload={handleDownloadOwned}
                   />
                 ))}
               </div>
@@ -743,6 +813,13 @@ export default function App() {
                 className="hover:text-[#1C1B19] cursor-pointer"
               >
                 Bundle offers
+              </button>
+              <button
+                type="button"
+                onClick={() => setCartOpen(true)}
+                className="hover:text-[#1C1B19] cursor-pointer"
+              >
+                Cart ({cartProducts.length})
               </button>
               <a href={`mailto:${storeSettings.supportEmail}`} className="hover:text-[#1C1B19]">
                 Support
@@ -803,13 +880,16 @@ export default function App() {
 
       <CartCheckoutDrawer
         open={cartOpen}
-        onClose={() => setCartOpen(false)}
-        items={cartItems}
+        cartProducts={cartProducts}
         allProducts={products}
+        guestReceipts={guestReceipts}
+        onClose={() => setCartOpen(false)}
         onRemoveItem={handleRemoveFromCart}
-        onClearBag={() => setCartIds([])}
-        onOrderComplete={(receipt) => {
-          setGuestReceipts((prev) => [receipt, ...prev]);
+        onClearCart={handleClearCart}
+        onOrderCompleted={handleOrderCompleted}
+        onBrowseShop={() => {
+          setShopCategorySlug('all');
+          navigate('/shop');
         }}
       />
     </div>

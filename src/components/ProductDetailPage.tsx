@@ -6,11 +6,11 @@ import {
   FileText,
   Layers,
   Share2,
-  ShoppingCart,
+  ShoppingBag,
 } from 'lucide-react';
 import type { ProductRecord } from '../lib/schemas.ts';
-import { formatInr } from '../lib/utils.ts';
 import { CoverArtwork } from './CoverArtwork.tsx';
+import { useCurrency } from './CurrencyProvider.tsx';
 import { ProductCard } from './ProductCard.tsx';
 import { Button } from './ui/primitives.tsx';
 
@@ -18,14 +18,15 @@ interface ProductDetailPageProps {
   product: ProductRecord | null;
   allProducts: ProductRecord[];
   cartIds: string[];
-  ownedIds: Set<string>;
+  ownedIds: string[];
+  downloadingId: string | null;
   onNavigateHome: () => void;
   onNavigateShop: () => void;
   onOpenProduct: (slug: string) => void;
   onAddToCart: (product: ProductRecord) => void;
   onBuyNow: (product: ProductRecord) => void;
   onOpenCart: () => void;
-  onDownload: (product: ProductRecord) => Promise<void>;
+  onDownload: (product: ProductRecord) => void;
 }
 
 export function ProductDetailPage({
@@ -33,6 +34,7 @@ export function ProductDetailPage({
   allProducts,
   cartIds,
   ownedIds,
+  downloadingId,
   onNavigateShop,
   onOpenProduct,
   onAddToCart,
@@ -40,9 +42,9 @@ export function ProductDetailPage({
   onOpenCart,
   onDownload,
 }: ProductDetailPageProps) {
+  const { currency, convertInr, formatFromInr } = useCurrency();
   const [selectedPreview, setSelectedPreview] = useState<string>('');
   const [copied, setCopied] = useState(false);
-  const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
     if (product) {
@@ -51,15 +53,23 @@ export function ProductDetailPage({
     }
   }, [product]);
 
-  // Dynamic Product SEO, OpenGraph & Schema.org JSON-LD for Pinterest and social sharing
+  // Dynamic Product SEO, canonical link, OpenGraph & Schema.org JSON-LD
   useEffect(() => {
     if (!product) return;
     const prevTitle = document.title;
     document.title = `${product.title} — food nest.`;
 
-    const setMeta = (selector: string, content: string) => {
-      const el = document.querySelector(selector);
-      if (el) el.setAttribute('content', content);
+    const setMeta = (selector: string, attr: string, content: string) => {
+      let el = document.querySelector(selector);
+      if (!el) {
+        el = document.createElement('meta');
+        const propMatch = selector.match(/\[property="([^"]+)"\]/);
+        const nameMatch = selector.match(/\[name="([^"]+)"\]/);
+        if (propMatch) el.setAttribute('property', propMatch[1]);
+        if (nameMatch) el.setAttribute('name', nameMatch[1]);
+        document.head.appendChild(el);
+      }
+      el.setAttribute(attr, content);
     };
 
     const pageUrl = `${window.location.origin}/products/${product.slug}`;
@@ -67,27 +77,23 @@ export function ProductDetailPage({
       ? product.coverImage
       : `${window.location.origin}${product.coverImage}`;
 
-    setMeta('meta[name="description"]', product.subtitle);
-    setMeta('meta[property="og:title"]', `${product.title} — food nest.`);
-    setMeta('meta[property="og:description"]', product.subtitle);
-    setMeta('meta[name="twitter:title"]', `${product.title} — food nest.`);
-    setMeta('meta[name="twitter:description"]', product.subtitle);
+    setMeta('meta[name="description"]', 'content', product.subtitle);
+    setMeta('meta[property="og:title"]', 'content', `${product.title} — food nest.`);
+    setMeta('meta[property="og:description"]', 'content', product.subtitle);
+    setMeta('meta[property="og:type"]', 'content', 'product');
+    setMeta('meta[property="og:image"]', 'content', absoluteImage);
+    setMeta('meta[property="og:url"]', 'content', pageUrl);
+    setMeta('meta[name="twitter:title"]', 'content', `${product.title} — food nest.`);
+    setMeta('meta[name="twitter:description"]', 'content', product.subtitle);
+    setMeta('meta[name="twitter:image"]', 'content', absoluteImage);
 
-    let ogImg = document.querySelector('meta[property="og:image"]');
-    if (!ogImg) {
-      ogImg = document.createElement('meta');
-      ogImg.setAttribute('property', 'og:image');
-      document.head.appendChild(ogImg);
+    let canonical = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.rel = 'canonical';
+      document.head.appendChild(canonical);
     }
-    ogImg.setAttribute('content', absoluteImage);
-
-    let ogUrl = document.querySelector('meta[property="og:url"]');
-    if (!ogUrl) {
-      ogUrl = document.createElement('meta');
-      ogUrl.setAttribute('property', 'og:url');
-      document.head.appendChild(ogUrl);
-    }
-    ogUrl.setAttribute('content', pageUrl);
+    canonical.href = pageUrl;
 
     const ldScript = document.createElement('script');
     ldScript.type = 'application/ld+json';
@@ -101,8 +107,8 @@ export function ProductDetailPage({
       brand: { '@type': 'Brand', name: 'food nest.' },
       offers: {
         '@type': 'Offer',
-        priceCurrency: 'INR',
-        price: String(product.priceInr),
+        priceCurrency: currency,
+        price: String(convertInr(product.priceInr)),
         availability: 'https://schema.org/InStock',
         url: pageUrl,
       },
@@ -114,7 +120,7 @@ export function ProductDetailPage({
       document.title = prevTitle;
       document.getElementById('product-jsonld')?.remove();
     };
-  }, [product]);
+  }, [product, currency, convertInr]);
 
   const includedBooks = useMemo(() => {
     if (!product || product.productType !== 'bundle') return [];
@@ -151,10 +157,13 @@ export function ProductDetailPage({
     new Set([product.coverImage, ...(product.previewImages || [])].filter(Boolean))
   );
   const inCart = cartIds.includes(product.id);
-  const isOwned = ownedIds.has(product.id);
-  const hasDiscount = product.compareAtInr > product.priceInr;
+  const isOwned = ownedIds.includes(product.id);
+  const isDownloading = downloadingId === product.id;
+  const displayPrice = convertInr(product.priceInr);
+  const displayCompareAt = convertInr(product.compareAtInr);
+  const hasDiscount = product.compareAtInr > product.priceInr && displayCompareAt > displayPrice;
   const discountPct = hasDiscount
-    ? Math.round(((product.compareAtInr - product.priceInr) / product.compareAtInr) * 100)
+    ? Math.round(((displayCompareAt - displayPrice) / displayCompareAt) * 100)
     : 0;
 
   const handleShare = async () => {
@@ -171,15 +180,6 @@ export function ProductDetailPage({
       await navigator.clipboard.writeText(shareUrl);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    }
-  };
-
-  const handleDownloadClick = async () => {
-    setDownloading(true);
-    try {
-      await onDownload(product);
-    } finally {
-      setDownloading(false);
     }
   };
 
@@ -243,7 +243,7 @@ export function ProductDetailPage({
             </div>
           </div>
 
-          {/* Right: Contiguous Purchase Module & Details */}
+          {/* Right: Cart & Purchase Module + Details */}
           <div className="space-y-6 lg:col-span-7">
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#575550]">
@@ -267,12 +267,12 @@ export function ProductDetailPage({
 
             <div className="flex flex-wrap items-baseline gap-3 border-y border-[#E4E1DA] py-4">
               <span className="font-mono text-2xl font-semibold tabular-nums text-[#1C1B19]">
-                {formatInr(product.priceInr)}
+                {formatFromInr(product.priceInr)}
               </span>
               {hasDiscount ? (
                 <>
                   <span className="font-mono text-sm tabular-nums text-[#8A8780] line-through">
-                    {formatInr(product.compareAtInr)}
+                    {formatFromInr(product.compareAtInr)}
                   </span>
                   <span className="rounded-md bg-[#F3F0EA] px-2 py-0.5 text-xs font-semibold text-[#C86432]">
                     Save {discountPct}%
@@ -281,41 +281,39 @@ export function ProductDetailPage({
               ) : null}
             </div>
 
-            {/* Desktop Purchase Actions */}
+            {/* Desktop Actions */}
             <div className="hidden flex-wrap items-center gap-3 md:flex">
               {isOwned ? (
                 <Button
                   size="lg"
-                  onClick={handleDownloadClick}
-                  disabled={downloading}
-                  className="bg-[#2D6A4F] text-white hover:bg-[#22523D]"
+                  variant="accent"
+                  disabled={isDownloading}
+                  onClick={() => onDownload(product)}
                 >
                   <Download className="h-4 w-4" />
-                  {downloading ? 'Preparing PDF...' : 'Download PDF'}
+                  {isDownloading ? 'Preparing PDF...' : 'Download PDF'}
+                </Button>
+              ) : inCart ? (
+                <Button size="lg" variant="outline" onClick={onOpenCart}>
+                  <Check className="h-4 w-4 text-[#2D6A4F]" />
+                  In cart — View cart
                 </Button>
               ) : (
                 <>
-                  {inCart ? (
-                    <Button size="lg" variant="outline" onClick={onOpenCart}>
-                      <Check className="h-4 w-4 text-[#2D6A4F]" />
-                      In cart — View cart
-                    </Button>
-                  ) : (
-                    <Button
-                      size="lg"
-                      variant="outline"
-                      onClick={() => onAddToCart(product)}
-                    >
-                      <ShoppingCart className="h-4 w-4" />
-                      Add to cart
-                    </Button>
-                  )}
                   <Button
                     size="lg"
                     variant="accent"
                     onClick={() => onBuyNow(product)}
                   >
                     Buy now
+                  </Button>
+                  <Button
+                    size="lg"
+                    variant="outline"
+                    onClick={() => onAddToCart(product)}
+                  >
+                    <ShoppingBag className="h-4 w-4" />
+                    Add to cart
                   </Button>
                 </>
               )}
@@ -325,7 +323,7 @@ export function ProductDetailPage({
               {product.description}
             </p>
 
-            {/* What's Included & Digital Delivery Info */}
+            {/* What's Included & Instant PDF Delivery */}
             <div className="rounded-xl border border-[#E4E1DA] bg-[#F8F6F1] p-5">
               <h2 className="text-sm font-semibold text-[#1C1B19]">What&apos;s included</h2>
               <div className="mt-3 grid grid-cols-1 gap-3 text-sm text-[#575550] sm:grid-cols-3">
@@ -346,14 +344,14 @@ export function ProductDetailPage({
                     <p className="font-medium text-[#1C1B19]">
                       {product.recipeCount} Recipes
                     </p>
-                    <p className="text-xs">Metric & cup measurements</p>
+                    <p className="text-xs">Metric &amp; cup measurements</p>
                   </div>
                 </div>
                 <div className="flex items-start gap-2.5">
                   <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#C86432]" />
                   <div>
-                    <p className="font-medium text-[#1C1B19]">Digital download</p>
-                    <p className="text-xs">Instant &amp; sent to your email</p>
+                    <p className="font-medium text-[#1C1B19]">Instant PDF download</p>
+                    <p className="text-xs">Starts immediately after payment</p>
                   </div>
                 </div>
               </div>
@@ -386,7 +384,7 @@ export function ProductDetailPage({
                           {book.author} · {book.recipeCount} recipes
                         </p>
                         <p className="mt-1 font-mono text-xs text-[#8A8780]">
-                          Value {formatInr(book.priceInr)}
+                          Value {formatFromInr(book.priceInr)}
                         </p>
                       </div>
                     </button>
@@ -429,7 +427,8 @@ export function ProductDetailPage({
                   key={rel.id}
                   product={rel}
                   inCart={cartIds.includes(rel.id)}
-                  isOwned={ownedIds.has(rel.id)}
+                  isOwned={ownedIds.includes(rel.id)}
+                  downloadingId={downloadingId}
                   onOpenProduct={onOpenProduct}
                   onAddToCart={onAddToCart}
                   onOpenCart={onOpenCart}
@@ -446,44 +445,53 @@ export function ProductDetailPage({
         <div className="flex items-center justify-between gap-3">
           <div>
             <p className="font-mono text-base font-semibold tabular-nums text-[#1C1B19]">
-              {formatInr(product.priceInr)}
+              {formatFromInr(product.priceInr)}
             </p>
             {hasDiscount ? (
               <p className="font-mono text-xs tabular-nums text-[#8A8780] line-through">
-                {formatInr(product.compareAtInr)}
+                {formatFromInr(product.compareAtInr)}
               </p>
             ) : (
-              <p className="text-[11px] text-[#575550]">Digital download</p>
+              <p className="text-[11px] text-[#575550]">Instant PDF</p>
             )}
           </div>
 
-          {isOwned ? (
-            <Button
-              onClick={handleDownloadClick}
-              disabled={downloading}
-              className="flex-1 bg-[#2D6A4F] text-white"
-            >
-              <Download className="h-4 w-4" />
-              {downloading ? 'Preparing...' : 'Download PDF'}
-            </Button>
-          ) : (
-            <div className="flex flex-1 items-center gap-2">
-              <Button
-                variant="outline"
-                onClick={() => (inCart ? onOpenCart() : onAddToCart(product))}
-                className="flex-1"
-              >
-                {inCart ? 'View cart' : 'Add to cart'}
-              </Button>
+          <div className="flex flex-1 items-center gap-2">
+            {isOwned ? (
               <Button
                 variant="accent"
-                onClick={() => onBuyNow(product)}
+                disabled={isDownloading}
+                onClick={() => onDownload(product)}
                 className="flex-1"
               >
-                Buy now
+                <Download className="h-4 w-4" />
+                {isDownloading ? 'Preparing...' : 'Download PDF'}
               </Button>
-            </div>
-          )}
+            ) : inCart ? (
+              <Button variant="outline" onClick={onOpenCart} className="flex-1">
+                <Check className="h-4 w-4 text-[#2D6A4F]" />
+                In cart — View cart
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => onAddToCart(product)}
+                  aria-label="Add to cart"
+                  className="px-3.5"
+                >
+                  <ShoppingBag className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="accent"
+                  onClick={() => onBuyNow(product)}
+                  className="flex-1"
+                >
+                  Buy now
+                </Button>
+              </>
+            )}
+          </div>
         </div>
       </div>
     </div>

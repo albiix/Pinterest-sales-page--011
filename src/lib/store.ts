@@ -33,6 +33,7 @@ import type {
   StoreSettingsRecord,
   UserProfileRecord,
 } from './schemas.ts';
+import type { CurrencyCode } from './currency.ts';
 import {
   DEFAULT_CATEGORIES,
   DEFAULT_COUPONS,
@@ -107,7 +108,14 @@ export async function fetchPublicCatalog(): Promise<{
 }> {
   try {
     const [catSnap, prodSnap] = await Promise.all([
-      getDocs(query(collection(db, 'categories'), where('sortOrder', '>=', 0), orderBy('sortOrder', 'asc'), limit(40))),
+      getDocs(
+        query(
+          collection(db, 'categories'),
+          where('sortOrder', '>=', 0),
+          orderBy('sortOrder', 'asc'),
+          limit(40)
+        )
+      ),
       getDocs(query(collection(db, 'products'), where('published', '==', true), limit(100))),
     ]);
 
@@ -130,11 +138,11 @@ export async function fetchPublicCatalog(): Promise<{
 
     return {
       categories: categories.length > 0 ? categories : DEFAULT_CATEGORIES,
-      products,
-      fromFirestore: true,
+      products: products.length > 0 ? products : DEFAULT_PRODUCTS,
+      fromFirestore: products.length > 0,
     };
   } catch (error) {
-    console.warn('Using bundled development catalog fallback:', error);
+    console.warn('Using bundled catalog fallback:', error);
     return {
       categories: DEFAULT_CATEGORIES,
       products: DEFAULT_PRODUCTS,
@@ -158,17 +166,18 @@ export async function fetchAdminCatalog(): Promise<{
 
   const [catSnap, prodSnap, couponSnap] = await Promise.all([
     listWithPath(
-      getDocs(query(collection(db, 'categories'), where('sortOrder', '>=', 0), orderBy('sortOrder', 'asc'), limit(50))),
+      getDocs(
+        query(
+          collection(db, 'categories'),
+          where('sortOrder', '>=', 0),
+          orderBy('sortOrder', 'asc'),
+          limit(50)
+        )
+      ),
       'categories'
     ),
-    listWithPath(
-      getDocs(query(collection(db, 'products'), limit(150))),
-      'products'
-    ),
-    listWithPath(
-      getDocs(query(collection(db, 'coupons'), limit(50))),
-      'coupons'
-    ),
+    listWithPath(getDocs(query(collection(db, 'products'), limit(150))), 'products'),
+    listWithPath(getDocs(query(collection(db, 'coupons'), limit(50))), 'coupons'),
   ]);
 
   return {
@@ -188,9 +197,10 @@ export async function fetchAdminCatalog(): Promise<{
 
 export async function seedStarterCatalogToFirestore(): Promise<void> {
   try {
-    const batch = writeBatch(db);
+    // Commit categories first so product create rules verifying category existence succeed
+    const categoryBatch = writeBatch(db);
     for (const cat of DEFAULT_CATEGORIES) {
-      batch.set(doc(db, 'categories', cat.id), {
+      categoryBatch.set(doc(db, 'categories', cat.id), {
         name: cat.name,
         slug: cat.slug,
         description: cat.description,
@@ -200,6 +210,9 @@ export async function seedStarterCatalogToFirestore(): Promise<void> {
         updatedAt: serverTimestamp(),
       });
     }
+    await categoryBatch.commit();
+
+    const batch = writeBatch(db);
     for (const prod of DEFAULT_PRODUCTS) {
       batch.set(doc(db, 'products', prod.id), {
         title: prod.title,
@@ -331,13 +344,13 @@ export async function saveProduct(
     productType: values.productType,
     categoryId: values.categoryId,
     categoryName,
-    priceInr: Number(values.priceInr),
-    compareAtInr: Number(values.compareAtInr),
+    priceInr: Math.round(Number(values.priceInr)),
+    compareAtInr: Math.round(Number(values.compareAtInr)),
     coverImage: values.coverImage,
     previewImages: previewImages.length > 0 ? previewImages : [values.coverImage],
     accentHex: values.accentHex,
-    pages: Number(values.pages),
-    recipeCount: Number(values.recipeCount),
+    pages: Math.round(Number(values.pages)),
+    recipeCount: Math.round(Number(values.recipeCount)),
     edition: values.edition,
     fileName: values.fileName,
     fileSizeLabel: values.fileSizeLabel,
@@ -358,13 +371,17 @@ export async function saveProduct(
         updatedAt: serverTimestamp(),
       });
     } else {
-      await updateDoc(ref, {
+      const existingSnap = await getDoc(ref);
+      const createdAt = existingSnap.exists()
+        ? existingSnap.data().createdAt ?? serverTimestamp()
+        : serverTimestamp();
+      await setDoc(ref, {
         ...payload,
+        createdAt,
         updatedAt: serverTimestamp(),
       });
     }
 
-    // Sync relational bundle_items collection when product is a bundle
     if (values.productType === 'bundle') {
       const existingLinks = await getDocs(
         query(collection(db, 'bundle_items'), where('bundleId', '==', id), limit(30))
@@ -436,6 +453,8 @@ export async function createPaidOrder(params: {
   discountInr: number;
   couponCode: string;
   totalInr: number;
+  currency?: CurrencyCode;
+  chargedAmountMinor?: number;
   paymentProvider: 'razorpay' | 'razorpay_test';
   razorpayOrderId: string;
   razorpayPaymentId: string;
@@ -445,8 +464,9 @@ export async function createPaidOrder(params: {
   const orderNumber =
     params.orderNumber || `FN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
   const path = `orders/${orderId}`;
+  const currency: CurrencyCode = params.currency || 'INR';
 
-  const docData = {
+  const docData: Record<string, unknown> = {
     orderNumber,
     userId: 'guest',
     customerName: params.customerName.slice(0, 100),
@@ -458,7 +478,7 @@ export async function createPaidOrder(params: {
     discountInr: Math.round(params.discountInr),
     couponCode: params.couponCode.slice(0, 32),
     totalInr: Math.round(params.totalInr),
-    currency: 'INR' as const,
+    currency,
     status: 'paid' as const,
     paymentProvider: params.paymentProvider,
     razorpayOrderId: params.razorpayOrderId,
@@ -468,11 +488,15 @@ export async function createPaidOrder(params: {
     updatedAt: serverTimestamp(),
   };
 
+  if (typeof params.chargedAmountMinor === 'number' && Number.isFinite(params.chargedAmountMinor)) {
+    docData.chargedAmountMinor = Math.round(params.chargedAmountMinor);
+  }
+
   try {
     await setDoc(doc(db, 'orders', orderId), docData);
     return {
       id: orderId,
-      ...docData,
+      ...(docData as Omit<OrderRecord, 'id'>),
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -535,8 +559,8 @@ export async function updateOrderStatus(
 }
 
 export function isUserAdmin(user: User | null): boolean {
-  if (!user || !user.emailVerified) return false;
-  return user.email === ADMIN_EMAIL;
+  if (!user || !user.emailVerified || !user.email) return false;
+  return user.email.toLowerCase() === ADMIN_EMAIL.toLowerCase();
 }
 
 export function getMillis(ts: unknown): number {
@@ -578,7 +602,6 @@ export async function requestSignedDownload(
     throw new Error(payload.error || 'Could not authorize PDF download.');
   }
 
-  // Record audit log in Firestore downloads collection
   if (orderId) {
     const dlId = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     await setDoc(doc(db, 'downloads', dlId), {

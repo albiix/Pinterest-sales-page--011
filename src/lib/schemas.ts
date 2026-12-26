@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import type { CurrencyCode } from './currency.ts';
 
 export const CATEGORY_SLUG_REGEX = /^[a-z0-9-]+$/;
 export const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
-export const COUPON_CODE_REGEX = /^[A-Z0-9_-]+$/;
+export const COUPON_CODE_REGEX = /^[A-Z0-9_-]{2,32}$/;
 
 export const categorySchema = z.object({
   name: z.string().trim().min(1, 'Category name is required').max(60, 'Max 60 characters'),
@@ -57,17 +58,24 @@ export const couponSchema = z.object({
     .string()
     .trim()
     .toUpperCase()
-    .min(2, 'Code must be at least 2 characters')
+    .min(2, 'Min 2 characters')
     .max(32, 'Max 32 characters')
-    .regex(COUPON_CODE_REGEX, 'Uppercase letters, numbers, hyphens, and underscores only'),
+    .regex(COUPON_CODE_REGEX, 'Use uppercase letters, numbers, hyphens, or underscores'),
   discountType: z.enum(['percent', 'fixed']),
-  discountValue: z.coerce.number().int().min(1).max(50000),
+  discountValue: z.coerce.number().int().min(1, 'Must be at least 1').max(50000),
   minOrderInr: z.coerce.number().int().min(0).max(100000),
   active: z.boolean(),
-  description: z.string().trim().min(1).max(160),
+  description: z.string().trim().min(1, 'Description is required').max(160),
 });
 
 export type CouponFormValues = z.infer<typeof couponSchema>;
+
+export const checkoutCustomerSchema = z.object({
+  customerName: z.string().trim().min(1, 'Enter your name').max(100),
+  customerEmail: z.string().trim().email('Enter a valid email address').max(160),
+});
+
+export type CheckoutCustomerFormValues = z.infer<typeof checkoutCustomerSchema>;
 
 export const storeSettingsSchema = z.object({
   announcementEnabled: z.boolean(),
@@ -76,13 +84,6 @@ export const storeSettingsSchema = z.object({
 });
 
 export type StoreSettingsFormValues = z.infer<typeof storeSettingsSchema>;
-
-export const checkoutCustomerSchema = z.object({
-  customerName: z.string().trim().min(2, 'Enter your full name').max(100, 'Max 100 characters'),
-  customerEmail: z.string().trim().email('Enter a valid email address').max(160, 'Max 160 characters'),
-});
-
-export type CheckoutCustomerFormValues = z.infer<typeof checkoutCustomerSchema>;
 
 export interface CategoryRecord {
   id: string;
@@ -125,14 +126,6 @@ export interface ProductRecord {
   updatedAt?: unknown;
 }
 
-export interface BundleItemRecord {
-  id: string;
-  bundleId: string;
-  productId: string;
-  sortOrder: number;
-  createdAt?: unknown;
-}
-
 export interface CouponRecord {
   id: string;
   code: string;
@@ -141,22 +134,6 @@ export interface CouponRecord {
   minOrderInr: number;
   active: boolean;
   description: string;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-}
-
-export interface StoreSettingsRecord {
-  announcementEnabled: boolean;
-  announcementText: string;
-  supportEmail: string;
-  updatedAt?: unknown;
-}
-
-export interface UserProfileRecord {
-  uid: string;
-  displayName: string;
-  email: string;
-  photoURL: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -170,11 +147,12 @@ export interface OrderRecord {
   productIds: string[];
   itemTitles: string[];
   itemCount: number;
-  subtotalInr?: number;
-  discountInr?: number;
-  couponCode?: string;
+  subtotalInr: number;
+  discountInr: number;
+  couponCode: string;
   totalInr: number;
-  currency: 'INR';
+  currency: CurrencyCode;
+  chargedAmountMinor?: number;
   status: 'paid' | 'pending' | 'refunded';
   paymentProvider: 'razorpay' | 'razorpay_test';
   razorpayOrderId: string;
@@ -193,11 +171,38 @@ export interface DownloadLogRecord {
   createdAt?: unknown;
 }
 
+export interface UserProfileRecord {
+  uid: string;
+  displayName: string;
+  email: string;
+  role?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface GuestReceiptRecord {
   orderId: string;
   orderNumber: string;
-  customerEmail: string;
   receiptToken: string;
+  customerName: string;
+  customerEmail: string;
   productIds: string[];
+  deliverableProductIds?: string[];
+  itemTitles: string[];
+  totalInr: number;
+  currency?: CurrencyCode;
+  chargedAmountMinor?: number;
+  couponCode: string;
+  discountInr: number;
+  paymentProvider: 'razorpay' | 'razorpay_test';
+  razorpayPaymentId: string;
+  createdAtIso: string;
+}
+
+export interface StoreSettingsRecord {
+  announcementEnabled: boolean;
+  announcementText: string;
+  supportEmail: string;
+  updatedAt?: unknown;
 }
 

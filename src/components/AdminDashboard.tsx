@@ -6,22 +6,25 @@ import {
   ArrowLeft,
   BarChart3,
   BookOpen,
+  CheckCircle2,
+  FileText,
   FolderKanban,
   Layers,
   LayoutDashboard,
   Lock,
   Pencil,
   Plus,
-  ReceiptText,
+  Receipt,
+  RefreshCw,
   Search,
   Settings,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
   Users,
 } from 'lucide-react';
 import { STUDIO_COVER_GALLERY } from '../data/seedCatalog.ts';
-import { auth } from '../lib/firebase.ts';
 import {
   categorySchema,
   couponSchema,
@@ -54,6 +57,7 @@ import {
   seedStarterCatalogToFirestore,
   updateOrderStatus,
 } from '../lib/store.ts';
+import { formatMinorPrice } from '../lib/currency.ts';
 import { cn, formatInr, slugify } from '../lib/utils.ts';
 import { Button, Dialog, Input, Label, Textarea } from './ui/primitives.tsx';
 
@@ -79,6 +83,96 @@ interface AdminDashboardProps {
   onCatalogMutated: () => Promise<void>;
 }
 
+async function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadImageToServer(user: User, file: File): Promise<string> {
+  const token = await user.getIdToken();
+  const base64Data = await readFileAsBase64(file);
+  const res = await fetch('/api/studio/upload-image', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      fileName: file.name,
+      mimeType: file.type,
+      base64Data,
+    }),
+  });
+  const data = (await res.json()) as { url?: string; error?: string };
+  if (!res.ok || !data.url) {
+    throw new Error(data.error || 'Image upload failed.');
+  }
+  return data.url;
+}
+
+async function uploadPdfToServer(
+  user: User,
+  file: File
+): Promise<{ storagePdfKey: string; fileSizeLabel: string }> {
+  const token = await user.getIdToken();
+  const base64Data = await readFileAsBase64(file);
+  const res = await fetch('/api/studio/upload-pdf', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      fileName: file.name,
+      base64Data,
+    }),
+  });
+  const data = (await res.json()) as {
+    storagePdfKey?: string;
+    fileSizeLabel?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.storagePdfKey || !data.fileSizeLabel) {
+    throw new Error(data.error || 'PDF upload failed.');
+  }
+  return {
+    storagePdfKey: data.storagePdfKey,
+    fileSizeLabel: data.fileSizeLabel,
+  };
+}
+
+function productToFormValues(product: ProductRecord): ProductFormValues {
+  return {
+    title: product.title,
+    slug: product.slug,
+    subtitle: product.subtitle,
+    description: product.description,
+    author: product.author,
+    productType: product.productType,
+    categoryId: product.categoryId,
+    priceInr: product.priceInr,
+    compareAtInr: product.compareAtInr,
+    coverImage: product.coverImage,
+    previewImagesText: product.previewImages.join('\n'),
+    accentHex: product.accentHex,
+    pages: product.pages,
+    recipeCount: product.recipeCount,
+    edition: product.edition,
+    fileName: product.fileName,
+    fileSizeLabel: product.fileSizeLabel,
+    storagePdfKey: product.storagePdfKey || '',
+    bundleProductIds: product.bundleProductIds || [],
+    published: product.published,
+    featured: product.featured,
+    tableOfContentsText: product.tableOfContents.join('\n'),
+    sampleRecipesText: product.sampleRecipes.join('\n'),
+  };
+}
+
 export function AdminDashboard({
   currentPath,
   user,
@@ -93,12 +187,16 @@ export function AdminDashboard({
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [customers, setCustomers] = useState<UserProfileRecord[]>([]);
   const [downloads, setDownloads] = useState<DownloadLogRecord[]>([]);
+
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
+  const [publishingAll, setPublishingAll] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
 
   const [editingCategory, setEditingCategory] = useState<CategoryRecord | 'new' | null>(null);
   const [editingCoupon, setEditingCoupon] = useState<CouponRecord | 'new' | null>(null);
@@ -111,16 +209,20 @@ export function AdminDashboard({
     setLoading(true);
     setErrorBanner(null);
     try {
-      const [catalogData, salesData] = await Promise.all([
+      const [catalogData, orderData] = await Promise.all([
         fetchAdminCatalog(),
-        fetchAdminOrdersAndCustomers(),
+        fetchAdminOrdersAndCustomers().catch(() => ({
+          orders: [] as OrderRecord[],
+          customers: [] as UserProfileRecord[],
+          downloads: [] as DownloadLogRecord[],
+        })),
       ]);
       setCategories(catalogData.categories);
       setProducts(catalogData.products);
       setCoupons(catalogData.coupons);
-      setOrders(salesData.orders);
-      setCustomers(salesData.customers);
-      setDownloads(salesData.downloads);
+      setOrders(orderData.orders);
+      setCustomers(orderData.customers);
+      setDownloads(orderData.downloads);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Unable to load store records.');
     } finally {
@@ -134,7 +236,6 @@ export function AdminDashboard({
     }
   }, [adminAuthorized, loadAdminData]);
 
-  // Redirect /studio/login to /studio/dashboard automatically once authenticated as admin
   useEffect(() => {
     if (adminAuthorized && currentPath === '/studio/login') {
       onNavigate('/studio/dashboard');
@@ -150,63 +251,73 @@ export function AdminDashboard({
     [products]
   );
 
-  const customerSummaries = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
-    const byEmail = new Map<
+  const metrics = useMemo(() => {
+    const paidOrders = orders.filter((o) => o.status === 'paid');
+    const totalRevenue = paidOrders.reduce((sum, o) => sum + Number(o.totalInr || 0), 0);
+    const totalDiscounts = paidOrders.reduce((sum, o) => sum + Number(o.discountInr || 0), 0);
+    const aov = paidOrders.length > 0 ? Math.round(totalRevenue / paidOrders.length) : 0;
+    const bundleIds = new Set(bundlesOnly.map((b) => b.id));
+    const bundleSales = paidOrders.filter((o) =>
+      o.productIds.some((pid) => bundleIds.has(pid))
+    ).length;
+    const publishedCount = products.filter((p) => p.published).length;
+
+    return {
+      totalRevenue,
+      totalDiscounts,
+      paidOrderCount: paidOrders.length,
+      aov,
+      bundleSales,
+      publishedCount,
+      totalProducts: products.length,
+      totalDownloads: downloads.length,
+    };
+  }, [orders, products, bundlesOnly, downloads]);
+
+  const combinedCustomers = useMemo(() => {
+    const map = new Map<
       string,
-      { uid: string; displayName: string; email: string; orderCount: number; totalSpentInr: number }
+      { key: string; name: string; email: string; orderCount: number; totalSpent: number; lastOrderMs: number }
     >();
 
     for (const c of customers) {
-      const key = c.email.trim().toLowerCase();
-      if (!key) continue;
-      byEmail.set(key, {
-        uid: c.uid,
-        displayName: c.displayName,
+      const emailKey = (c.email || '').toLowerCase();
+      if (!emailKey) continue;
+      map.set(emailKey, {
+        key: c.uid,
+        name: c.displayName || c.email.split('@')[0] || 'Customer',
         email: c.email,
         orderCount: 0,
-        totalSpentInr: 0,
+        totalSpent: 0,
+        lastOrderMs: getMillis(c.createdAt),
       });
     }
 
-    for (const o of orders) {
-      if (o.status !== 'paid') continue;
-      const key = o.customerEmail.trim().toLowerCase();
-      if (!key) continue;
-      const existing = byEmail.get(key);
+    for (const order of orders) {
+      if (order.status !== 'paid') continue;
+      const emailKey = (order.customerEmail || '').toLowerCase();
+      if (!emailKey) continue;
+      const existing = map.get(emailKey);
+      const ms = getMillis(order.createdAt);
       if (existing) {
         existing.orderCount += 1;
-        existing.totalSpentInr += o.totalInr;
+        existing.totalSpent += Number(order.totalInr || 0);
+        if (ms > existing.lastOrderMs) existing.lastOrderMs = ms;
+        if (!existing.name && order.customerName) existing.name = order.customerName;
       } else {
-        byEmail.set(key, {
-          uid: `email:${key}`,
-          displayName: o.customerName,
-          email: o.customerEmail,
+        map.set(emailKey, {
+          key: emailKey,
+          name: order.customerName || order.customerEmail.split('@')[0] || 'Customer',
+          email: order.customerEmail,
           orderCount: 1,
-          totalSpentInr: o.totalInr,
+          totalSpent: Number(order.totalInr || 0),
+          lastOrderMs: ms,
         });
       }
     }
 
-    return Array.from(byEmail.values()).filter((c) => {
-      if (!q) return true;
-      return c.displayName.toLowerCase().includes(q) || c.email.toLowerCase().includes(q);
-    });
-  }, [customers, orders, searchTerm]);
-
-  const metrics = useMemo(() => {
-    const paidOrders = orders.filter((o) => o.status === 'paid');
-    const revenueInr = paidOrders.reduce((sum, o) => sum + o.totalInr, 0);
-    const publishedCount = products.filter((p) => p.published).length;
-    return {
-      revenueInr,
-      paidOrdersCount: paidOrders.length,
-      publishedCount,
-      totalProducts: products.length,
-      customerCount: customerSummaries.length,
-      downloadCount: downloads.length,
-    };
-  }, [orders, products, customerSummaries.length, downloads]);
+    return Array.from(map.values()).sort((a, b) => b.totalSpent - a.totalSpent);
+  }, [customers, orders]);
 
   const filteredProducts = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -219,17 +330,6 @@ export function AdminDashboard({
       );
     });
   }, [ebooksOnly, searchTerm]);
-
-  const filteredOrders = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
-    if (!q) return orders;
-    return orders.filter(
-      (o) =>
-        o.orderNumber.toLowerCase().includes(q) ||
-        o.customerName.toLowerCase().includes(q) ||
-        o.customerEmail.toLowerCase().includes(q)
-    );
-  }, [orders, searchTerm]);
 
   const editMatch = currentPath.match(/^\/studio\/products\/([^/]+)\/edit$/);
   const editingProductId = editMatch ? editMatch[1] : null;
@@ -245,52 +345,77 @@ export function AdminDashboard({
       await loadAdminData();
       await onCatalogMutated();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to publish starter catalog.');
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to load sample catalog.');
     } finally {
       setSeeding(false);
     }
   };
 
-  const handleTogglePublish = async (product: ProductRecord) => {
+  const handleRefresh = async () => {
+    setRefreshing(true);
     try {
-      await saveProduct(
-        product.id,
-        {
-          title: product.title,
-          slug: product.slug,
-          subtitle: product.subtitle,
-          description: product.description,
-          author: product.author,
-          productType: product.productType,
-          categoryId: product.categoryId,
-          priceInr: product.priceInr,
-          compareAtInr: product.compareAtInr,
-          coverImage: product.coverImage,
-          previewImagesText: product.previewImages.join('\n'),
-          accentHex: product.accentHex,
-          pages: product.pages,
-          recipeCount: product.recipeCount,
-          edition: product.edition,
-          fileName: product.fileName,
-          fileSizeLabel: product.fileSizeLabel,
-          storagePdfKey: product.storagePdfKey,
-          bundleProductIds: product.bundleProductIds,
-          published: !product.published,
-          featured: product.featured,
-          tableOfContentsText: product.tableOfContents.join('\n'),
-          sampleRecipesText: product.sampleRecipes.join('\n'),
-        },
-        product.categoryName,
-        false
-      );
+      await loadAdminData();
+      setNoticeBanner('Store records refreshed.');
+      setTimeout(() => setNoticeBanner(null), 2500);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleTogglePublish = async (product: ProductRecord) => {
+    setErrorBanner(null);
+    setNoticeBanner(null);
+    try {
+      const nextPublished = !product.published;
+      const formValues = {
+        ...productToFormValues(product),
+        published: nextPublished,
+      };
+      await saveProduct(product.id, formValues, product.categoryName, false);
       await loadAdminData();
       await onCatalogMutated();
+      setNoticeBanner(
+        nextPublished
+          ? `Published "${product.title}" at ${formatInr(product.priceInr)}.`
+          : `Moved "${product.title}" to drafts.`
+      );
+      setTimeout(() => setNoticeBanner(null), 4000);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Unable to update product status.');
     }
   };
 
+  const draftProducts = useMemo(() => products.filter((p) => !p.published), [products]);
+
+  const handlePublishAllDrafts = async () => {
+    if (draftProducts.length === 0) return;
+    setPublishingAll(true);
+    setErrorBanner(null);
+    setNoticeBanner(null);
+    try {
+      for (const product of draftProducts) {
+        const formValues = {
+          ...productToFormValues(product),
+          published: true,
+        };
+        await saveProduct(product.id, formValues, product.categoryName, false);
+      }
+      const count = draftProducts.length;
+      await loadAdminData();
+      await onCatalogMutated();
+      setNoticeBanner(
+        `Published ${count} product${count === 1 ? '' : 's'}. Storefront and checkout now use your Firestore prices.`
+      );
+      setTimeout(() => setNoticeBanner(null), 5000);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to publish draft products.');
+    } finally {
+      setPublishingAll(false);
+    }
+  };
+
   const handleDeleteProduct = async (product: ProductRecord) => {
+    setErrorBanner(null);
     try {
       await removeProduct(product.id);
       await loadAdminData();
@@ -301,6 +426,7 @@ export function AdminDashboard({
   };
 
   const handleDeleteCategory = async (category: CategoryRecord) => {
+    setErrorBanner(null);
     try {
       await removeCategory(category.id);
       await loadAdminData();
@@ -310,13 +436,24 @@ export function AdminDashboard({
     }
   };
 
+  const handleDeleteCoupon = async (coupon: CouponRecord) => {
+    setErrorBanner(null);
+    try {
+      await removeCoupon(coupon.code);
+      await loadAdminData();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to delete coupon.');
+    }
+  };
+
   const handleStatusChange = async (
     orderId: string,
     status: 'paid' | 'pending' | 'refunded'
   ) => {
+    setErrorBanner(null);
     try {
       await updateOrderStatus(orderId, status);
-      await loadAdminData();
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Unable to update order status.');
     }
@@ -342,7 +479,7 @@ export function AdminDashboard({
           </div>
           <h1 className="text-2xl font-semibold text-[#1C1B19]">Store management</h1>
           <p className="text-sm leading-relaxed text-[#575550]">
-            Sign in with the verified store administrator Google account to access Food Nest management tools.
+            Sign in with the verified store administrator Google account to manage books, PDF files, orders, coupons, and settings.
           </p>
           {signInError ? (
             <p className="rounded-lg border border-[#E4E1DA] bg-[#F8F6F1] px-3 py-2 text-xs text-[#575550]">
@@ -390,7 +527,7 @@ export function AdminDashboard({
     { path: '/studio/products', label: 'Products', icon: BookOpen },
     { path: '/studio/bundles', label: 'Bundles', icon: Layers },
     { path: '/studio/categories', label: 'Categories', icon: FolderKanban },
-    { path: '/studio/orders', label: 'Orders', icon: ReceiptText },
+    { path: '/studio/orders', label: 'Orders', icon: Receipt },
     { path: '/studio/customers', label: 'Customers', icon: Users },
     { path: '/studio/analytics', label: 'Analytics', icon: BarChart3 },
     { path: '/studio/settings', label: 'Settings', icon: Settings },
@@ -447,7 +584,7 @@ export function AdminDashboard({
             );
           })}
         </nav>
-        <div className="mt-6 hidden border-t border-[#E4E1DA] pt-4 lg:block">
+        <div className="mt-6 hidden space-y-1 border-t border-[#E4E1DA] pt-4 lg:block">
           <button
             type="button"
             onClick={() => onNavigate('/')}
@@ -455,6 +592,13 @@ export function AdminDashboard({
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             Return to storefront
+          </button>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="flex min-h-[36px] w-full items-center gap-2 rounded-lg px-3 text-xs text-[#7A7770] hover:bg-[#EFEBE2] hover:text-[#1C1B19] cursor-pointer"
+          >
+            Sign out
           </button>
         </div>
       </aside>
@@ -467,7 +611,15 @@ export function AdminDashboard({
               {activeHeading}
             </h1>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {(currentPath === '/studio/dashboard' ||
+              currentPath === '/studio/orders' ||
+              currentPath === '/studio/analytics') ? (
+              <Button variant="outline" size="sm" onClick={handleRefresh} disabled={refreshing}>
+                <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+                Refresh
+              </Button>
+            ) : null}
             {currentPath === '/studio/products' ? (
               <Button
                 variant="accent"
@@ -503,19 +655,25 @@ export function AdminDashboard({
           </div>
         ) : null}
 
+        {noticeBanner ? (
+          <div className="mb-6 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-3 text-sm text-[#166534]">
+            {noticeBanner}
+          </div>
+        ) : null}
+
         {!loading && products.length === 0 && categories.length === 0 ? (
           <div className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E4E1DA] bg-[#F8F6F1] p-5">
             <div>
               <p className="text-base font-semibold text-[#1C1B19]">
-                Initialize store catalog in Firestore
+                Initialize sample catalog in Firestore
               </p>
               <p className="text-sm text-[#575550]">
-                Load the sample categories, individual eBooks, bundles, and starter coupon codes.
+                Loads starter categories, digital cookbooks, bundles, discount coupons, and announcement settings.
               </p>
             </div>
             <Button onClick={handleSeedStarter} disabled={seeding} variant="accent">
               <Sparkles className="h-4 w-4" />
-              {seeding ? 'Publishing...' : 'Load sample catalog'}
+              {seeding ? 'Loading...' : 'Load sample catalog'}
             </Button>
           </div>
         ) : null}
@@ -533,30 +691,48 @@ export function AdminDashboard({
 
         {/* Dashboard Overview */}
         {!loading && (currentPath === '/studio/dashboard' || currentPath === '/studio/login') ? (
-          <div className="space-y-8">
+          <div className="space-y-6">
+            {draftProducts.length > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] px-4 py-3 text-sm text-[#92400E]">
+                <span>
+                  {metrics.publishedCount === 0
+                    ? `All ${metrics.totalProducts} products in Firestore are saved as drafts, so the website and checkout still use the default sample prices until you publish them.`
+                    : `${draftProducts.length} product${draftProducts.length === 1 ? ' is' : 's are'} still saved as draft${draftProducts.length === 1 ? '' : 's'}. Draft changes do not appear on the storefront or at checkout.`}
+                </span>
+                <Button
+                  size="sm"
+                  variant="accent"
+                  disabled={publishingAll}
+                  onClick={handlePublishAllDrafts}
+                >
+                  {publishingAll ? 'Publishing...' : `Publish all (${draftProducts.length})`}
+                </Button>
+              </div>
+            ) : null}
+
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
-                <p className="text-xs font-medium text-[#575550]">Revenue</p>
+                <p className="text-xs font-medium text-[#575550]">Paid revenue</p>
                 <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-[#1C1B19]">
-                  {formatInr(metrics.revenueInr)}
+                  {formatInr(metrics.totalRevenue)}
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
                 <p className="text-xs font-medium text-[#575550]">Paid orders</p>
                 <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-[#1C1B19]">
-                  {metrics.paidOrdersCount}
+                  {metrics.paidOrderCount}
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
-                <p className="text-xs font-medium text-[#575550]">Published items</p>
+                <p className="text-xs font-medium text-[#575550]">Published products</p>
                 <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-[#1C1B19]">
                   {metrics.publishedCount} / {metrics.totalProducts}
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
-                <p className="text-xs font-medium text-[#575550]">Customers</p>
+                <p className="text-xs font-medium text-[#575550]">Verified downloads</p>
                 <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-[#1C1B19]">
-                  {metrics.customerCount}
+                  {metrics.totalDownloads}
                 </p>
               </div>
             </div>
@@ -574,7 +750,7 @@ export function AdminDashboard({
               </div>
               {orders.length === 0 ? (
                 <div className="rounded-xl border border-[#E4E1DA] bg-white p-8 text-center text-sm text-[#575550]">
-                  No orders yet.
+                  No orders yet. Completed Razorpay checkouts will appear here automatically.
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-[#E4E1DA] bg-white">
@@ -584,26 +760,28 @@ export function AdminDashboard({
                         <th className="px-4 py-3">Order</th>
                         <th className="px-4 py-3">Customer</th>
                         <th className="px-4 py-3">Items</th>
-                        <th className="px-4 py-3">Status</th>
                         <th className="px-4 py-3 text-right">Total</th>
+                        <th className="px-4 py-3">Status</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#ECE9E2]">
-                      {orders.slice(0, 6).map((order) => (
-                        <tr key={order.id}>
-                          <td className="px-4 py-3 font-mono text-xs">{order.orderNumber}</td>
-                          <td className="px-4 py-3 text-xs">
-                            <p className="font-medium text-[#1C1B19]">{order.customerName}</p>
-                            <p className="text-[#7A7770]">{order.customerEmail}</p>
+                      {orders.slice(0, 8).map((order) => (
+                        <tr key={order.id} className="hover:bg-[#F8F6F1]">
+                          <td className="px-4 py-3 font-mono text-xs font-medium text-[#1C1B19]">
+                            {order.orderNumber}
                           </td>
-                          <td className="px-4 py-3 text-xs text-[#575550]">
+                          <td className="px-4 py-3">
+                            <p className="text-xs font-medium text-[#1C1B19]">{order.customerName}</p>
+                            <p className="text-[11px] text-[#7A7770]">{order.customerEmail}</p>
+                          </td>
+                          <td className="max-w-xs truncate px-4 py-3 text-xs text-[#575550]">
                             {order.itemTitles.join(', ')}
                           </td>
-                          <td className="px-4 py-3 capitalize text-xs font-medium text-[#2D6A4F]">
-                            {order.status}
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono font-medium tabular-nums">
+                          <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums">
                             {formatInr(order.totalInr)}
+                          </td>
+                          <td className="px-4 py-3 text-xs capitalize text-[#575550]">
+                            {order.status}
                           </td>
                         </tr>
                       ))}
@@ -618,12 +796,30 @@ export function AdminDashboard({
         {/* Products List */}
         {!loading && currentPath === '/studio/products' ? (
           <div className="space-y-4">
+            {draftProducts.length > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] px-4 py-3 text-sm text-[#92400E]">
+                <span>
+                  {metrics.publishedCount === 0
+                    ? `All ${metrics.totalProducts} products are currently drafts, so price edits will not update the website or Razorpay checkout until published.`
+                    : `${draftProducts.length} draft product${draftProducts.length === 1 ? '' : 's'} hidden from storefront and checkout.`}
+                </span>
+                <Button
+                  size="sm"
+                  variant="accent"
+                  disabled={publishingAll}
+                  onClick={handlePublishAllDrafts}
+                >
+                  {publishingAll ? 'Publishing...' : `Publish all (${draftProducts.length})`}
+                </Button>
+              </div>
+            ) : null}
+
             <div className="relative max-w-sm">
               <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-[#7A7770]" />
               <Input
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search eBooks..."
+                placeholder="Search books..."
                 className="pl-9"
               />
             </div>
@@ -635,6 +831,7 @@ export function AdminDashboard({
                     <th className="px-4 py-3">Book</th>
                     <th className="px-4 py-3">Category</th>
                     <th className="px-4 py-3 text-right">Price</th>
+                    <th className="px-4 py-3">PDF asset</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
@@ -645,7 +842,7 @@ export function AdminDashboard({
                       <td className="px-4 py-3">
                         <p className="font-medium text-[#1C1B19]">{product.title}</p>
                         <p className="text-xs text-[#7A7770]">
-                          {product.author} · {product.fileName}
+                          {product.author} · /products/{product.slug}
                         </p>
                       </td>
                       <td className="px-4 py-3 text-xs text-[#575550]">{product.categoryName}</td>
@@ -653,14 +850,29 @@ export function AdminDashboard({
                         {formatInr(product.priceInr)}
                       </td>
                       <td className="px-4 py-3">
+                        {product.storagePdfKey ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#F0FDF4] px-2 py-0.5 text-xs font-medium text-[#166534]">
+                            <CheckCircle2 className="h-3 w-3" />
+                            Uploaded PDF
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#F3F0EA] px-2 py-0.5 text-xs font-medium text-[#575550]">
+                            <FileText className="h-3 w-3" />
+                            Auto-generated
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
                         <button
                           type="button"
                           onClick={() => handleTogglePublish(product)}
-                          className={`text-xs font-medium cursor-pointer ${
-                            product.published ? 'text-[#2D6A4F]' : 'text-[#7A7770]'
+                          className={`inline-flex items-center rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                            product.published
+                              ? 'bg-[#F0FDF4] text-[#166534] hover:bg-[#DCFCE7]'
+                              : 'bg-[#FFFBEB] text-[#92400E] hover:bg-[#FEF3C7]'
                           }`}
                         >
-                          {product.published ? 'Published' : 'Archived'}
+                          {product.published ? 'Published' : 'Draft · Publish'}
                         </button>
                       </td>
                       <td className="px-4 py-3 text-right">
@@ -694,12 +906,16 @@ export function AdminDashboard({
         {/* Dedicated /studio/products/new or /studio/products/:id/edit */}
         {!loading && (currentPath === '/studio/products/new' || Boolean(editingProductId)) ? (
           <ProductEditorView
+            key={editingProductId || 'new'}
+            user={user}
             product={editingProductRecord}
             categories={categories}
             onCancel={() => onNavigate('/studio/products')}
-            onSaved={async () => {
+            onSaved={async (msg) => {
               await loadAdminData();
               await onCatalogMutated();
+              setNoticeBanner(msg);
+              setTimeout(() => setNoticeBanner(null), 5000);
               onNavigate('/studio/products');
             }}
           />
@@ -708,9 +924,24 @@ export function AdminDashboard({
         {/* Bundles Management */}
         {!loading && currentPath === '/studio/bundles' ? (
           <div className="space-y-4">
+            {bundlesOnly.some((b) => !b.published) ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] px-4 py-3 text-sm text-[#92400E]">
+                <span>
+                  Draft bundles are hidden from the website and checkout until published.
+                </span>
+                <Button
+                  size="sm"
+                  variant="accent"
+                  disabled={publishingAll}
+                  onClick={handlePublishAllDrafts}
+                >
+                  {publishingAll ? 'Publishing...' : `Publish all (${draftProducts.length})`}
+                </Button>
+              </div>
+            ) : null}
             {bundlesOnly.length === 0 ? (
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-10 text-center text-sm text-[#575550]">
-                No bundles created yet. Combine existing individual eBooks into a bundle without uploading duplicate PDFs.
+                No bundles created yet. Combine existing individual books into a discounted bundle pack.
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -725,10 +956,10 @@ export function AdminDashboard({
                         alt={bundle.title}
                         className="h-24 w-18 shrink-0 rounded-lg object-cover"
                       />
-                      <div className="min-w-0 flex-1 space-y-1">
+                      <div className="min-w-0 flex-1 space-y-1.5">
                         <p className="text-xs font-medium text-[#C86432]">
-                          {bundle.bundleProductIds.length} included eBooks ·{' '}
-                          {bundle.published ? 'Published' : 'Unpublished'}
+                          {bundle.bundleProductIds.length} included books ·{' '}
+                          {bundle.published ? 'Published' : 'Draft'}
                         </p>
                         <h2 className="truncate text-base font-semibold text-[#1C1B19]">
                           {bundle.title}
@@ -826,56 +1057,70 @@ export function AdminDashboard({
 
         {/* Orders */}
         {!loading && currentPath === '/studio/orders' ? (
-          <div className="space-y-4">
-            <div className="relative max-w-sm">
-              <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-[#7A7770]" />
-              <Input
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search orders..."
-                className="pl-9"
-              />
+          orders.length === 0 ? (
+            <div className="rounded-xl border border-[#E4E1DA] bg-white p-10 text-center text-sm text-[#575550]">
+              No orders recorded yet. Verified Razorpay guest orders appear here immediately.
             </div>
-
+          ) : (
             <div className="overflow-x-auto rounded-xl border border-[#E4E1DA] bg-white">
               <table className="w-full text-left text-sm">
                 <thead className="border-b border-[#E4E1DA] bg-[#F8F6F1] text-xs font-semibold text-[#575550]">
                   <tr>
-                    <th className="px-4 py-3">Order</th>
+                    <th className="px-4 py-3">Order #</th>
                     <th className="px-4 py-3">Customer</th>
                     <th className="px-4 py-3">Items</th>
-                    <th className="px-4 py-3">Coupon</th>
+                    <th className="px-4 py-3">Provider</th>
                     <th className="px-4 py-3 text-right">Total</th>
                     <th className="px-4 py-3">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#ECE9E2]">
-                  {filteredOrders.map((order) => (
+                  {orders.map((order) => (
                     <tr key={order.id} className="hover:bg-[#F8F6F1]">
-                      <td className="px-4 py-3 font-mono text-xs">{order.orderNumber}</td>
-                      <td className="px-4 py-3 text-xs">
-                        <p className="font-medium text-[#1C1B19]">{order.customerName}</p>
-                        <p className="text-[#7A7770]">{order.customerEmail}</p>
+                      <td className="px-4 py-3">
+                        <p className="font-mono text-xs font-semibold text-[#1C1B19]">
+                          {order.orderNumber}
+                        </p>
+                        <p className="font-mono text-[10px] text-[#7A7770]">
+                          {order.razorpayPaymentId}
+                        </p>
                       </td>
-                      <td className="max-w-xs truncate px-4 py-3 text-xs text-[#575550]">
+                      <td className="px-4 py-3">
+                        <p className="text-xs font-medium text-[#1C1B19]">{order.customerName}</p>
+                        <p className="text-[11px] text-[#7A7770]">{order.customerEmail}</p>
+                      </td>
+                      <td className="max-w-xs px-4 py-3 text-xs text-[#575550]">
                         {order.itemTitles.join(', ')}
+                        {order.couponCode ? (
+                          <span className="ml-2 font-mono text-[10px] text-[#166534]">
+                            [{order.couponCode}]
+                          </span>
+                        ) : null}
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-[#575550]">
-                        {order.couponCode || '—'}
+                        {order.paymentProvider}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono font-medium tabular-nums">
-                        {formatInr(order.totalInr)}
+                      <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums">
+                        <p>{formatInr(order.totalInr)}</p>
+                        {order.currency &&
+                        order.currency !== 'INR' &&
+                        typeof order.chargedAmountMinor === 'number' ? (
+                          <p className="text-[10px] font-normal text-[#7A7770]">
+                            Charged {formatMinorPrice(order.chargedAmountMinor, order.currency)}
+                          </p>
+                        ) : null}
                       </td>
                       <td className="px-4 py-3">
                         <select
                           value={order.status}
+                          aria-label={`Order status for ${order.orderNumber}`}
                           onChange={(e) =>
                             handleStatusChange(
                               order.id,
                               e.target.value as 'paid' | 'pending' | 'refunded'
                             )
                           }
-                          className="rounded-md border border-[#DDD9D0] bg-white px-2.5 py-1.5 text-xs font-medium"
+                          className="rounded-lg border border-[#DDD9D0] bg-white px-2 py-1 text-xs font-medium text-[#1C1B19]"
                         >
                           <option value="paid">Paid</option>
                           <option value="pending">Pending</option>
@@ -887,22 +1132,16 @@ export function AdminDashboard({
                 </tbody>
               </table>
             </div>
-          </div>
+          )
         ) : null}
 
         {/* Customers */}
         {!loading && currentPath === '/studio/customers' ? (
-          <div className="space-y-4">
-            <div className="relative max-w-sm">
-              <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-[#7A7770]" />
-              <Input
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search customers..."
-                className="pl-9"
-              />
+          combinedCustomers.length === 0 ? (
+            <div className="rounded-xl border border-[#E4E1DA] bg-white p-10 text-center text-sm text-[#575550]">
+              No customers yet. Customer names and emails appear here after completed orders.
             </div>
-
+          ) : (
             <div className="overflow-x-auto rounded-xl border border-[#E4E1DA] bg-white">
               <table className="w-full text-left text-sm">
                 <thead className="border-b border-[#E4E1DA] bg-[#F8F6F1] text-xs font-semibold text-[#575550]">
@@ -911,83 +1150,100 @@ export function AdminDashboard({
                     <th className="px-4 py-3">Email</th>
                     <th className="px-4 py-3 text-right">Orders</th>
                     <th className="px-4 py-3 text-right">Total spent</th>
+                    <th className="px-4 py-3">Last activity</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#ECE9E2]">
-                  {customerSummaries.map((cust) => (
-                    <tr key={cust.uid} className="hover:bg-[#F8F6F1]">
-                      <td className="px-4 py-3 font-medium text-[#1C1B19]">{cust.displayName}</td>
-                      <td className="px-4 py-3 text-xs text-[#575550]">{cust.email}</td>
+                  {combinedCustomers.map((c) => (
+                    <tr key={c.key} className="hover:bg-[#F8F6F1]">
+                      <td className="px-4 py-3 font-medium text-[#1C1B19]">{c.name}</td>
+                      <td className="px-4 py-3 text-xs text-[#575550]">{c.email}</td>
                       <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
-                        {cust.orderCount}
+                        {c.orderCount}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono font-medium tabular-nums">
-                        {formatInr(cust.totalSpentInr)}
+                      <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums">
+                        {formatInr(c.totalSpent)}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-[#7A7770]">
+                        {c.lastOrderMs ? new Date(c.lastOrderMs).toLocaleDateString() : '—'}
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-          </div>
+          )
         ) : null}
 
-        {/* Analytics */}
+        {/* Analytics & Verified PDF Download Audit Log */}
         {!loading && currentPath === '/studio/analytics' ? (
           <div className="space-y-6">
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
                 <p className="text-xs font-medium text-[#575550]">Average order value</p>
                 <p className="mt-2 font-mono text-2xl font-semibold tabular-nums">
-                  {metrics.paidOrdersCount > 0
-                    ? formatInr(Math.round(metrics.revenueInr / metrics.paidOrdersCount))
-                    : formatInr(0)}
+                  {formatInr(metrics.aov)}
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
-                <p className="text-xs font-medium text-[#575550]">Bundle offerings</p>
+                <p className="text-xs font-medium text-[#575550]">Orders with bundles</p>
                 <p className="mt-2 font-mono text-2xl font-semibold tabular-nums">
-                  {bundlesOnly.length}
+                  {metrics.bundleSales}
+                </p>
+              </div>
+              <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
+                <p className="text-xs font-medium text-[#575550]">Coupon discounts</p>
+                <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-[#2D6A4F]">
+                  {formatInr(metrics.totalDiscounts)}
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
                 <p className="text-xs font-medium text-[#575550]">Verified PDF downloads</p>
-                <p className="mt-2 font-mono text-2xl font-semibold tabular-nums">
-                  {metrics.downloadCount}
+                <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-[#C86432]">
+                  {metrics.totalDownloads}
                 </p>
               </div>
             </div>
 
             <div className="rounded-xl border border-[#E4E1DA] bg-white p-5">
               <h2 className="mb-4 text-base font-semibold text-[#1C1B19]">
-                Recent download audit log
+                Verified PDF download log
               </h2>
               {downloads.length === 0 ? (
-                <p className="text-sm text-[#575550]">No PDF downloads recorded yet.</p>
+                <p className="text-sm text-[#575550]">
+                  No PDF downloads recorded yet. Entries appear when verified buyers download their cookbooks.
+                </p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead className="border-b border-[#E4E1DA] text-xs text-[#575550]">
                       <tr>
                         <th className="py-2 pr-4">File</th>
+                        <th className="py-2 pr-4">Product ID</th>
                         <th className="py-2 pr-4">Order ID</th>
-                        <th className="py-2">Date</th>
+                        <th className="py-2">Time</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#ECE9E2]">
-                      {downloads.slice(0, 12).map((dl) => (
-                        <tr key={dl.id}>
-                          <td className="py-2.5 pr-4 font-mono text-xs">{dl.fileName}</td>
-                          <td className="py-2.5 pr-4 font-mono text-xs text-[#575550]">
-                            {dl.orderId}
-                          </td>
-                          <td className="py-2.5 font-mono text-xs text-[#575550]">
-                            {getMillis(dl.createdAt)
-                              ? new Date(getMillis(dl.createdAt)).toLocaleDateString('en-IN')
-                              : 'Recent'}
-                          </td>
-                        </tr>
-                      ))}
+                      {downloads.slice(0, 30).map((dl) => {
+                        const ms = getMillis(dl.createdAt);
+                        return (
+                          <tr key={dl.id}>
+                            <td className="py-2 pr-4 font-mono text-xs text-[#1C1B19]">
+                              {dl.fileName}
+                            </td>
+                            <td className="py-2 pr-4 font-mono text-xs text-[#575550]">
+                              {dl.productId}
+                            </td>
+                            <td className="py-2 pr-4 font-mono text-xs text-[#7A7770]">
+                              {dl.orderId}
+                            </td>
+                            <td className="py-2 font-mono text-xs text-[#7A7770]">
+                              {ms ? new Date(ms).toLocaleString() : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -996,18 +1252,92 @@ export function AdminDashboard({
           </div>
         ) : null}
 
-        {/* Settings & Coupons */}
+        {/* Settings + Discount Coupons CRUD */}
         {!loading && currentPath === '/studio/settings' ? (
-          <StudioSettingsView
-            coupons={coupons}
-            onAddCoupon={() => setEditingCoupon('new')}
-            onEditCoupon={(c) => setEditingCoupon(c)}
-            onDeleteCoupon={async (code) => {
-              await removeCoupon(code);
-              await loadAdminData();
-            }}
-            onSavedSettings={onCatalogMutated}
-          />
+          <div className="space-y-8">
+            <StudioSettingsView onSavedSettings={onCatalogMutated} />
+
+            <section className="space-y-4 rounded-xl border border-[#E4E1DA] bg-white p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="flex items-center gap-2 text-base font-semibold text-[#1C1B19]">
+                    <Tag className="h-4 w-4 text-[#C86432]" />
+                    Discount coupons
+                  </h2>
+                  <p className="text-xs text-[#575550]">
+                    Validated server-side during Razorpay checkout.
+                  </p>
+                </div>
+                <Button size="sm" variant="accent" onClick={() => setEditingCoupon('new')}>
+                  <Plus className="h-4 w-4" />
+                  Add coupon
+                </Button>
+              </div>
+
+              {coupons.length === 0 ? (
+                <p className="rounded-lg border border-[#E4E1DA] bg-[#F8F6F1] p-4 text-xs text-[#575550]">
+                  No coupons stored in Firestore yet. Add a coupon or load the sample catalog to create WELCOME10 and BUNDLE100.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-[#E4E1DA] text-xs text-[#575550]">
+                      <tr>
+                        <th className="py-2 pr-4">Code</th>
+                        <th className="py-2 pr-4">Discount</th>
+                        <th className="py-2 pr-4">Min order</th>
+                        <th className="py-2 pr-4">Status</th>
+                        <th className="py-2 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#ECE9E2]">
+                      {coupons.map((coupon) => (
+                        <tr key={coupon.code}>
+                          <td className="py-2.5 pr-4">
+                            <p className="font-mono text-xs font-semibold text-[#1C1B19]">
+                              {coupon.code}
+                            </p>
+                            <p className="text-[11px] text-[#7A7770]">{coupon.description}</p>
+                          </td>
+                          <td className="py-2.5 pr-4 font-mono text-xs">
+                            {coupon.discountType === 'percent'
+                              ? `${coupon.discountValue}% off`
+                              : `${formatInr(coupon.discountValue)} off`}
+                          </td>
+                          <td className="py-2.5 pr-4 font-mono text-xs tabular-nums">
+                            {formatInr(coupon.minOrderInr)}
+                          </td>
+                          <td className="py-2.5 pr-4 text-xs">
+                            <span className={coupon.active ? 'text-[#166534]' : 'text-[#7A7770]'}>
+                              {coupon.active ? 'Active' : 'Inactive'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setEditingCoupon(coupon)}
+                                className="rounded-md p-1.5 text-[#575550] hover:bg-[#EFEBE2] hover:text-[#1C1B19] cursor-pointer"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCoupon(coupon)}
+                                className="rounded-md p-1.5 text-[#575550] hover:bg-[#FEF2F2] hover:text-[#DC2626] cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
         ) : null}
       </main>
 
@@ -1038,10 +1368,12 @@ export function AdminDashboard({
         ebooks={ebooksOnly}
         categories={categories}
         onClose={() => setBundleModalProduct(null)}
-        onSaved={async () => {
+        onSaved={async (msg) => {
           setBundleModalProduct(null);
           await loadAdminData();
           await onCatalogMutated();
+          setNoticeBanner(msg);
+          setTimeout(() => setNoticeBanner(null), 5000);
         }}
       />
     </div>
@@ -1049,51 +1381,54 @@ export function AdminDashboard({
 }
 
 interface ProductEditorViewProps {
+  user: User;
   product: ProductRecord | null;
   categories: CategoryRecord[];
   onCancel: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (message: string) => Promise<void>;
 }
 
 function ProductEditorView({
+  user,
   product,
   categories,
   onCancel,
   onSaved,
 }: ProductEditorViewProps) {
   const [saving, setSaving] = useState(false);
-  const [uploadingPdf, setUploadingPdf] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [uploadingPdf, setUploadingPdf] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const defaultValues: ProductFormValues = useMemo(
-    () => ({
-      title: product?.title || '',
-      slug: product?.slug || '',
-      subtitle: product?.subtitle || '',
-      description: product?.description || '',
-      author: product?.author || '',
-      productType: product?.productType || 'ebook',
-      categoryId: product?.categoryId || categories[0]?.id || '',
-      priceInr: product?.priceInr ?? 499,
-      compareAtInr: product?.compareAtInr ?? 0,
-      coverImage: product?.coverImage || STUDIO_COVER_GALLERY[0].path,
-      previewImagesText: product?.previewImages.join('\n') || '',
-      accentHex: product?.accentHex || '#C86432',
-      pages: product?.pages ?? 140,
-      recipeCount: product?.recipeCount ?? 40,
-      edition: product?.edition || 'Digital PDF',
-      fileName: product?.fileName || 'food-nest-book.pdf',
-      fileSizeLabel: product?.fileSizeLabel || '18.0 MB',
-      storagePdfKey: product?.storagePdfKey || '',
-      bundleProductIds: product?.bundleProductIds || [],
-      published: product?.published ?? true,
-      featured: product?.featured ?? false,
-      tableOfContentsText:
-        product?.tableOfContents.join('\n') || '01. Pantry Basics\n02. Main Recipes',
-      sampleRecipesText:
-        product?.sampleRecipes.join('\n') || 'Roasted Seasonal Vegetables\nLemon Herb Pasta',
-    }),
+    () =>
+      product
+        ? productToFormValues(product)
+        : {
+            title: '',
+            slug: '',
+            subtitle: '',
+            description: '',
+            author: '',
+            productType: 'ebook',
+            categoryId: categories[0]?.id || '',
+            priceInr: 499,
+            compareAtInr: 0,
+            coverImage: STUDIO_COVER_GALLERY[0].path,
+            previewImagesText: '',
+            accentHex: '#C86432',
+            pages: 140,
+            recipeCount: 40,
+            edition: 'Digital PDF',
+            fileName: 'food-nest-book.pdf',
+            fileSizeLabel: '18.0 MB',
+            storagePdfKey: '',
+            bundleProductIds: [],
+            published: true,
+            featured: false,
+            tableOfContentsText: '01. Pantry Basics\n02. Main Recipes',
+            sampleRecipesText: 'Roasted Seasonal Vegetables\nLemon Herb Pasta',
+          },
     [product, categories]
   );
 
@@ -1109,71 +1444,19 @@ function ProductEditorView({
   });
 
   const selectedCover = watch('coverImage');
-  const storageKey = watch('storagePdfKey');
-
-  const handlePdfUpload = async (file: File) => {
-    const user = auth.currentUser;
-    if (!user) return;
-    setUploadingPdf(true);
-    setFormError(null);
-    try {
-      const idToken = await user.getIdToken();
-      const base64Data = await readFileAsDataUrl(file);
-      const res = await fetch('/api/studio/upload-pdf', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ fileName: file.name, base64Data }),
-      });
-      const data = (await res.json()) as {
-        storagePdfKey?: string;
-        fileSizeLabel?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.storagePdfKey) {
-        throw new Error(data.error || 'PDF upload failed.');
-      }
-      setValue('storagePdfKey', data.storagePdfKey);
-      setValue('fileName', file.name);
-      if (data.fileSizeLabel) setValue('fileSizeLabel', data.fileSizeLabel);
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'PDF upload failed.');
-    } finally {
-      setUploadingPdf(false);
-    }
-  };
+  const storagePdfKey = watch('storagePdfKey');
+  const isPublished = watch('published');
 
   const handleImageUpload = async (file: File, target: 'cover' | 'preview') => {
-    const user = auth.currentUser;
-    if (!user) return;
     setUploadingImage(true);
     setFormError(null);
     try {
-      const idToken = await user.getIdToken();
-      const base64Data = await readFileAsDataUrl(file);
-      const res = await fetch('/api/studio/upload-image', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          fileName: file.name,
-          mimeType: file.type || 'image/jpeg',
-          base64Data,
-        }),
-      });
-      const data = (await res.json()) as { url?: string; error?: string };
-      if (!res.ok || !data.url) {
-        throw new Error(data.error || 'Image upload failed.');
-      }
+      const url = await uploadImageToServer(user, file);
       if (target === 'cover') {
-        setValue('coverImage', data.url);
+        setValue('coverImage', url);
       } else {
         const current = watch('previewImagesText') || '';
-        setValue('previewImagesText', current ? `${current}\n${data.url}` : data.url);
+        setValue('previewImagesText', current ? `${current}\n${url}` : url);
       }
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Image upload failed.');
@@ -1182,16 +1465,35 @@ function ProductEditorView({
     }
   };
 
+  const handlePdfUpload = async (file: File) => {
+    setUploadingPdf(true);
+    setFormError(null);
+    try {
+      const uploaded = await uploadPdfToServer(user, file);
+      setValue('storagePdfKey', uploaded.storagePdfKey);
+      setValue('fileSizeLabel', uploaded.fileSizeLabel);
+      setValue('fileName', file.name);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'PDF upload failed.');
+    } finally {
+      setUploadingPdf(false);
+    }
+  };
+
   const onSubmit = async (values: ProductFormValues) => {
     setSaving(true);
     setFormError(null);
     try {
       const cat = categories.find((c) => c.id === values.categoryId);
-      const id = product?.id || values.slug;
-      await saveProduct(id, values, cat?.name || 'Recipes', !product);
-      await onSaved();
+      const id = product ? product.id : values.slug || slugify(values.title);
+      await saveProduct(id, values, cat?.name || 'Cookbook', !product);
+      await onSaved(
+        values.published
+          ? `Saved "${values.title}" at ${formatInr(Number(values.priceInr))} (Published — live on website & checkout).`
+          : `Saved "${values.title}" as a Draft — publish it to apply ${formatInr(Number(values.priceInr))} on the website & checkout.`
+      );
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to save product.');
+      setFormError(err instanceof Error ? err.message : 'Could not save product.');
     } finally {
       setSaving(false);
     }
@@ -1200,8 +1502,20 @@ function ProductEditorView({
   return (
     <form
       onSubmit={handleSubmit(onSubmit)}
-      className="max-w-3xl space-y-5 rounded-xl border border-[#E4E1DA] bg-white p-6"
+      className="max-w-4xl space-y-6 rounded-xl border border-[#E4E1DA] bg-white p-6"
     >
+      {formError ? (
+        <p className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#B91C1C]">
+          {formError}
+        </p>
+      ) : null}
+
+      {!isPublished ? (
+        <p className="rounded-lg border border-[#FCD34D] bg-[#FFFBEB] px-4 py-3 text-sm text-[#92400E]">
+          This book is currently a <strong>Draft</strong>. Price and content edits will not appear on the storefront or at Razorpay checkout until you check &ldquo;Published on storefront&rdquo; below and save.
+        </p>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div className="space-y-1.5">
           <Label htmlFor="prod-title">Title</Label>
@@ -1211,9 +1525,7 @@ function ProductEditorView({
             onChange={(e) => {
               register('title').onChange(e);
               if (!product) {
-                const s = slugify(e.target.value);
-                setValue('slug', s);
-                setValue('fileName', `food-nest-${s || 'book'}.pdf`);
+                setValue('slug', slugify(e.target.value));
               }
             }}
           />
@@ -1221,24 +1533,30 @@ function ProductEditorView({
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="prod-slug">URL slug</Label>
-          <Input id="prod-slug" {...register('slug')} disabled={Boolean(product)} />
+          <Input id="prod-slug" {...register('slug')} className="font-mono text-xs" />
+          {errors.slug ? <p className="text-xs text-[#DC2626]">{errors.slug.message}</p> : null}
         </div>
       </div>
 
       <div className="space-y-1.5">
         <Label htmlFor="prod-subtitle">Short description</Label>
         <Input id="prod-subtitle" {...register('subtitle')} />
+        {errors.subtitle ? <p className="text-xs text-[#DC2626]">{errors.subtitle.message}</p> : null}
       </div>
 
       <div className="space-y-1.5">
         <Label htmlFor="prod-desc">Full description</Label>
-        <Textarea id="prod-desc" rows={3} {...register('description')} />
+        <Textarea id="prod-desc" {...register('description')} rows={4} />
+        {errors.description ? (
+          <p className="text-xs text-[#DC2626]">{errors.description.message}</p>
+        ) : null}
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
         <div className="space-y-1.5">
           <Label htmlFor="prod-author">Author</Label>
           <Input id="prod-author" {...register('author')} />
+          {errors.author ? <p className="text-xs text-[#DC2626]">{errors.author.message}</p> : null}
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="prod-cat">Category</Label>
@@ -1255,70 +1573,84 @@ function ProductEditorView({
           </select>
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="prod-accent">Accent color</Label>
-          <Input id="prod-accent" {...register('accentHex')} />
-        </div>
-      </div>
-
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <div className="space-y-1.5">
           <Label htmlFor="prod-price">Price (INR)</Label>
-          <Input id="prod-price" type="number" {...register('priceInr')} />
+          <Input id="prod-price" type="number" min="0" step="1" {...register('priceInr')} />
+          {errors.priceInr ? <p className="text-xs text-[#DC2626]">{errors.priceInr.message}</p> : null}
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="prod-compare">Original price (INR)</Label>
-          <Input id="prod-compare" type="number" {...register('compareAtInr')} />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="prod-pages">Pages</Label>
-          <Input id="prod-pages" type="number" {...register('pages')} />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="prod-recipes">Recipes</Label>
-          <Input id="prod-recipes" type="number" {...register('recipeCount')} />
+          <Label htmlFor="prod-compare">Original price</Label>
+          <Input id="prod-compare" type="number" min="0" step="1" {...register('compareAtInr')} />
+          {errors.compareAtInr ? <p className="text-xs text-[#DC2626]">{errors.compareAtInr.message}</p> : null}
         </div>
       </div>
 
-      {/* Private PDF File Upload */}
-      <div className="space-y-2 rounded-lg border border-[#E4E1DA] bg-[#F8F6F1] p-4">
-        <Label>Private PDF eBook file</Label>
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-lg border border-[#DDD9D0] bg-white px-3.5 text-xs font-medium text-[#1C1B19] hover:bg-[#F3F0EA]">
+      {/* Private PDF Upload */}
+      <div className="space-y-3 rounded-xl border border-[#E4E1DA] bg-[#F8F6F1] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <Label>Private PDF eBook file</Label>
+            <p className="text-xs text-[#7A7770]">
+              Stored privately in <span className="font-mono">storage/private-pdfs/</span> and delivered via expiring signed URLs.
+            </p>
+          </div>
+          <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-lg border border-[#DDD9D0] bg-white px-3.5 text-xs font-medium text-[#1C1B19] hover:bg-[#EFEBE2]">
             <Upload className="h-3.5 w-3.5" />
-            {uploadingPdf ? 'Uploading PDF...' : 'Upload PDF file'}
+            {uploadingPdf ? 'Uploading PDF...' : 'Upload PDF'}
             <input
               type="file"
               accept="application/pdf"
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handlePdfUpload(f);
+                const file = e.target.files?.[0];
+                if (file) handlePdfUpload(file);
               }}
             />
           </label>
-          <span className="font-mono text-xs text-[#575550]">
-            {storageKey ? `Stored: ${storageKey}` : 'Uses dynamic PDF renderer when unset'}
-          </span>
         </div>
+        {storagePdfKey ? (
+          <p className="flex items-center gap-1.5 font-mono text-xs text-[#166534]">
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            Attached: {storagePdfKey}
+          </p>
+        ) : (
+          <p className="text-xs text-[#7A7770]">
+            No custom PDF uploaded — customers receive a formatted digital edition generated automatically from the book details and sample recipes.
+          </p>
+        )}
       </div>
 
-      {/* Cover & Preview Images */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
+      {/* Cover Image Upload & Gallery */}
+      <div className="space-y-3 rounded-xl border border-[#E4E1DA] bg-[#F8F6F1] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <Label>Cover image</Label>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[#C86432] hover:underline">
-            <Upload className="h-3.5 w-3.5" />
-            {uploadingImage ? 'Uploading...' : 'Upload cover image'}
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleImageUpload(f, 'cover');
-              }}
-            />
-          </label>
+          <div className="flex gap-2">
+            <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#DDD9D0] bg-white px-3 text-xs font-medium hover:bg-[#EFEBE2]">
+              <Upload className="h-3.5 w-3.5" />
+              {uploadingImage ? 'Uploading...' : 'Upload cover'}
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleImageUpload(file, 'cover');
+                }}
+              />
+            </label>
+            <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#DDD9D0] bg-white px-3 text-xs font-medium hover:bg-[#EFEBE2]">
+              <Plus className="h-3.5 w-3.5" />
+              Add preview image
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleImageUpload(file, 'preview');
+                }}
+              />
+            </label>
+          </div>
         </div>
         <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
           {STUDIO_COVER_GALLERY.map((item) => (
@@ -1330,73 +1662,82 @@ function ProductEditorView({
                 setValue('accentHex', item.accent);
               }}
               className={cn(
-                'overflow-hidden rounded-md border p-1 cursor-pointer',
+                'overflow-hidden rounded-lg border p-0.5 cursor-pointer',
                 selectedCover === item.path
                   ? 'border-[#C86432] ring-1 ring-[#C86432]'
-                  : 'border-[#E4E1DA] opacity-80 hover:opacity-100'
+                  : 'border-[#E4E1DA]'
               )}
             >
-              <img src={item.path} alt={item.label} className="aspect-[3/4] w-full object-cover" />
+              <img src={item.path} alt={item.label} className="aspect-[3/4] w-full rounded object-cover" />
             </button>
           ))}
         </div>
-        <Input {...register('coverImage')} />
+        <Input {...register('coverImage')} placeholder="/uploads/..." className="font-mono text-xs" />
       </div>
 
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between">
-          <Label htmlFor="prod-previews">Preview image URLs (one per line)</Label>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[#C86432] hover:underline">
-            <Upload className="h-3.5 w-3.5" />
-            Add preview image
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleImageUpload(f, 'preview');
-              }}
-            />
-          </label>
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <div className="space-y-1.5">
+          <Label htmlFor="prod-pages">Pages</Label>
+          <Input id="prod-pages" type="number" {...register('pages')} />
         </div>
-        <Textarea id="prod-previews" rows={2} {...register('previewImagesText')} />
+        <div className="space-y-1.5">
+          <Label htmlFor="prod-recipes">Recipes</Label>
+          <Input id="prod-recipes" type="number" {...register('recipeCount')} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="prod-edition">Edition</Label>
+          <Input id="prod-edition" {...register('edition')} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="prod-accent">Accent color</Label>
+          <Input id="prod-accent" {...register('accentHex')} className="font-mono text-xs" />
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div className="space-y-1.5">
-          <Label htmlFor="prod-toc">Chapters (one per line)</Label>
-          <Textarea id="prod-toc" rows={4} {...register('tableOfContentsText')} />
+          <Label htmlFor="prod-file">Download file name</Label>
+          <Input id="prod-file" {...register('fileName')} className="font-mono text-xs" />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="prod-samples">Sample recipes (one per line)</Label>
-          <Textarea id="prod-samples" rows={4} {...register('sampleRecipesText')} />
+          <Label htmlFor="prod-size">File size label</Label>
+          <Input id="prod-size" {...register('fileSizeLabel')} />
         </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <Label htmlFor="prod-toc">Table of contents (one line each)</Label>
+          <Textarea id="prod-toc" {...register('tableOfContentsText')} rows={4} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="prod-sample">Sample recipes (one line each)</Label>
+          <Textarea id="prod-sample" {...register('sampleRecipesText')} rows={4} />
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor="prod-previews">Additional preview image URLs (one line each)</Label>
+        <Textarea id="prod-previews" {...register('previewImagesText')} rows={2} className="font-mono text-xs" />
       </div>
 
       <div className="flex flex-wrap items-center gap-6">
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input type="checkbox" {...register('published')} className="h-4 w-4" />
-          Published in store
+        <label className="flex items-center gap-2 text-sm text-[#1C1B19] cursor-pointer">
+          <input type="checkbox" {...register('published')} className="h-4 w-4 accent-[#C86432]" />
+          Published on storefront
         </label>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input type="checkbox" {...register('featured')} className="h-4 w-4" />
-          Popular / featured book
+        <label className="flex items-center gap-2 text-sm text-[#1C1B19] cursor-pointer">
+          <input type="checkbox" {...register('featured')} className="h-4 w-4 accent-[#C86432]" />
+          Featured in popular books
         </label>
       </div>
 
-      {formError ? (
-        <p className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C]">
-          {formError}
-        </p>
-      ) : null}
-
-      <div className="flex justify-end gap-3 border-t border-[#E4E1DA] pt-4">
+      <div className="flex justify-end gap-2 border-t border-[#E4E1DA] pt-4">
         <Button type="button" variant="outline" onClick={onCancel}>
           Cancel
         </Button>
-        <Button type="submit" variant="accent" disabled={saving}>
-          {saving ? 'Saving...' : product ? 'Save changes' : 'Create product'}
+        <Button type="submit" variant="accent" disabled={saving || uploadingImage || uploadingPdf}>
+          {saving ? 'Saving...' : product ? 'Save changes' : 'Create book'}
         </Button>
       </div>
     </form>
@@ -1409,7 +1750,7 @@ interface BundleFormModalProps {
   ebooks: ProductRecord[];
   categories: CategoryRecord[];
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (message: string) => Promise<void>;
 }
 
 function BundleFormModal({
@@ -1420,33 +1761,34 @@ function BundleFormModal({
   onClose,
   onSaved,
 }: BundleFormModalProps) {
+  const [saving, setSaving] = useState(false);
   const [title, setTitle] = useState('');
-  const [slug, setSlug] = useState('');
   const [subtitle, setSubtitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [categoryId, setCategoryId] = useState('');
   const [priceInr, setPriceInr] = useState(999);
-  const [compareAtInr, setCompareAtInr] = useState(1499);
-  const [coverImage, setCoverImage] = useState(STUDIO_COVER_GALLERY[0].path);
+  const [compareAtInr, setCompareAtInr] = useState(1497);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [published, setPublished] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setTitle(bundle?.title || '');
-    setSlug(bundle?.slug || '');
-    setSubtitle(bundle?.subtitle || '');
-    setDescription(bundle?.description || '');
-    setCategoryId(bundle?.categoryId || categories[0]?.id || '');
-    setPriceInr(bundle?.priceInr ?? 999);
-    setCompareAtInr(bundle?.compareAtInr ?? 1399);
-    setCoverImage(bundle?.coverImage || STUDIO_COVER_GALLERY[0].path);
-    setSelectedIds(bundle?.bundleProductIds || []);
-    setPublished(bundle?.published ?? true);
+    if (bundle) {
+      setTitle(bundle.title);
+      setSubtitle(bundle.subtitle);
+      setPriceInr(bundle.priceInr);
+      setCompareAtInr(bundle.compareAtInr);
+      setSelectedIds(bundle.bundleProductIds || []);
+      setPublished(bundle.published);
+    } else {
+      setTitle('');
+      setSubtitle('');
+      setPriceInr(999);
+      setCompareAtInr(1497);
+      setSelectedIds(ebooks.slice(0, 2).map((b) => b.id));
+      setPublished(true);
+    }
     setError(null);
-  }, [open, bundle, categories]);
+  }, [open, bundle, ebooks]);
 
   const toggleBook = (id: string) => {
     setSelectedIds((prev) =>
@@ -1454,54 +1796,56 @@ function BundleFormModal({
     );
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (selectedIds.length < 2) {
-      setError('Select at least 2 individual eBooks for a bundle.');
+  const handleSave = async () => {
+    if (!title.trim() || selectedIds.length < 2) {
+      setError('Enter a bundle title and select at least 2 books.');
       return;
     }
     setSaving(true);
     setError(null);
     try {
-      const includedBooks = ebooks.filter((b) => selectedIds.includes(b.id));
-      const totalPages = includedBooks.reduce((s, b) => s + b.pages, 0);
-      const totalRecipes = includedBooks.reduce((s, b) => s + b.recipeCount, 0);
-      const cat = categories.find((c) => c.id === categoryId);
-      const bundleSlug = slug || slugify(title);
-
+      const included = ebooks.filter((b) => selectedIds.includes(b.id));
+      const slug = bundle ? bundle.slug : slugify(title);
+      const id = bundle ? bundle.id : slug;
+      const catId = bundle?.categoryId || categories[0]?.id || 'baking';
+      const catName = categories.find((c) => c.id === catId)?.name || 'Bundle';
       await saveProduct(
-        bundle?.id || bundleSlug,
+        id,
         {
-          title,
-          slug: bundleSlug,
-          subtitle,
-          description: description || subtitle,
-          author: 'Food Nest Collection',
+          title: title.trim(),
+          slug,
+          subtitle: subtitle.trim() || `${included.length} digital cookbooks together.`,
+          description:
+            bundle?.description ||
+            `Includes ${included.map((b) => b.title).join(', ')} for instant PDF download.`,
+          author: bundle?.author || 'Food Nest Collective',
           productType: 'bundle',
-          categoryId,
-          priceInr,
-          compareAtInr,
-          coverImage,
-          previewImagesText: includedBooks.map((b) => b.coverImage).join('\n'),
-          accentHex: '#C86432',
-          pages: totalPages || 250,
-          recipeCount: totalRecipes || 60,
-          edition: `${includedBooks.length}-Book Bundle`,
-          fileName: `food-nest-${bundleSlug}.pdf`,
-          fileSizeLabel: `${includedBooks.length} PDF files`,
-          storagePdfKey: '',
+          categoryId: catId,
+          priceInr: Number(priceInr),
+          compareAtInr: Number(compareAtInr),
+          coverImage: bundle?.coverImage || included[0]?.coverImage || STUDIO_COVER_GALLERY[0].path,
+          previewImagesText: included.map((b) => b.coverImage).join('\n'),
+          accentHex: bundle?.accentHex || '#C86432',
+          pages: included.reduce((sum, b) => sum + b.pages, 0),
+          recipeCount: included.reduce((sum, b) => sum + b.recipeCount, 0),
+          edition: `${included.length}-Book Bundle`,
+          fileName: `${slug}.pdf`,
+          fileSizeLabel: `${included.length} PDFs`,
+          storagePdfKey: bundle?.storagePdfKey || '',
           bundleProductIds: selectedIds,
           published,
           featured: true,
-          tableOfContentsText: includedBooks
-            .map((b, i) => `Book ${i + 1}: ${b.title} (${b.recipeCount} recipes)`)
-            .join('\n'),
-          sampleRecipesText: includedBooks.map((b) => b.sampleRecipes[0] || b.title).join('\n'),
+          tableOfContentsText: included.map((b, i) => `0${i + 1}. ${b.title}`).join('\n'),
+          sampleRecipesText: included.flatMap((b) => b.sampleRecipes.slice(0, 2)).join('\n'),
         },
-        cat?.name || 'Collections',
+        catName,
         !bundle
       );
-      await onSaved();
+      await onSaved(
+        published
+          ? `Saved bundle "${title.trim()}" at ${formatInr(Number(priceInr))} (Published — live on website & checkout).`
+          : `Saved bundle "${title.trim()}" as a Draft — publish it to apply ${formatInr(Number(priceInr))} on the website & checkout.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save bundle.');
     } finally {
@@ -1513,85 +1857,42 @@ function BundleFormModal({
     <Dialog
       open={open}
       onClose={onClose}
-      title={bundle ? `Edit ${bundle.title}` : 'Create bundle offer'}
-      maxWidthClass="max-w-2xl"
+      title={bundle ? 'Edit bundle' : 'New bundle'}
+      maxWidthClass="max-w-xl"
     >
-      <form onSubmit={handleSubmit} className="space-y-4 p-6">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label htmlFor="bun-title">Bundle title</Label>
-            <Input
-              id="bun-title"
-              value={title}
-              onChange={(e) => {
-                setTitle(e.target.value);
-                if (!bundle) setSlug(slugify(e.target.value));
-              }}
-              required
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="bun-slug">Slug</Label>
-            <Input
-              id="bun-slug"
-              value={slug}
-              onChange={(e) => setSlug(e.target.value)}
-              disabled={Boolean(bundle)}
-              required
-            />
-          </div>
+      <div className="space-y-4 p-6">
+        {error ? (
+          <p className="rounded-lg bg-[#FEF2F2] px-3 py-2 text-xs text-[#DC2626]">{error}</p>
+        ) : null}
+
+        <div className="space-y-1.5">
+          <Label htmlFor="bundle-title">Bundle title</Label>
+          <Input id="bundle-title" value={title} onChange={(e) => setTitle(e.target.value)} />
         </div>
 
         <div className="space-y-1.5">
-          <Label htmlFor="bun-sub">Short description</Label>
+          <Label htmlFor="bundle-subtitle">Short description</Label>
           <Input
-            id="bun-sub"
+            id="bundle-subtitle"
             value={subtitle}
             onChange={(e) => setSubtitle(e.target.value)}
-            required
           />
         </div>
 
-        <div className="space-y-1.5">
-          <Label htmlFor="bun-desc">Description</Label>
-          <Textarea
-            id="bun-desc"
-            rows={2}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1.5">
-            <Label htmlFor="bun-cat">Category</Label>
-            <select
-              id="bun-cat"
-              value={categoryId}
-              onChange={(e) => setCategoryId(e.target.value)}
-              className="flex min-h-[44px] w-full rounded-lg border border-[#DDD9D0] bg-white px-3 text-sm"
-            >
-              {categories.map((cat) => (
-                <option key={cat.id} value={cat.id}>
-                  {cat.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="bun-price">Bundle price (INR)</Label>
+            <Label htmlFor="bundle-price">Bundle price (INR)</Label>
             <Input
-              id="bun-price"
+              id="bundle-price"
               type="number"
               value={priceInr}
               onChange={(e) => setPriceInr(Number(e.target.value))}
-              required
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="bun-ref">Reference price (INR)</Label>
+            <Label htmlFor="bundle-compare">Combined value (INR)</Label>
             <Input
-              id="bun-ref"
+              id="bundle-compare"
               type="number"
               value={compareAtInr}
               onChange={(e) => setCompareAtInr(Number(e.target.value))}
@@ -1600,57 +1901,262 @@ function BundleFormModal({
         </div>
 
         <div className="space-y-2">
-          <Label>Select included individual eBooks (no duplicate PDF upload needed)</Label>
-          <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-[#E4E1DA] bg-[#F8F6F1] p-3">
+          <Label>Included books ({selectedIds.length})</Label>
+          <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-[#E4E1DA] bg-[#F8F6F1] p-2.5">
             {ebooks.map((book) => (
               <label
                 key={book.id}
-                className="flex items-center justify-between rounded-md bg-white px-3 py-2 text-sm cursor-pointer"
+                className="flex items-center justify-between gap-2 rounded-md bg-white px-3 py-2 text-xs cursor-pointer"
               >
-                <span className="flex items-center gap-2.5">
+                <span className="flex items-center gap-2">
                   <input
                     type="checkbox"
                     checked={selectedIds.includes(book.id)}
                     onChange={() => toggleBook(book.id)}
-                    className="h-4 w-4"
+                    className="h-4 w-4 accent-[#C86432]"
                   />
                   <span className="font-medium text-[#1C1B19]">{book.title}</span>
                 </span>
-                <span className="font-mono text-xs text-[#575550]">
-                  {formatInr(book.priceInr)}
-                </span>
+                <span className="font-mono text-[#7A7770]">{formatInr(book.priceInr)}</span>
               </label>
             ))}
           </div>
         </div>
 
-        <div className="space-y-1.5">
-          <Label>Bundle cover</Label>
-          <Input value={coverImage} onChange={(e) => setCoverImage(e.target.value)} />
-        </div>
-
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
+        <label className="flex items-center gap-2 text-sm text-[#1C1B19] cursor-pointer">
           <input
             type="checkbox"
             checked={published}
             onChange={(e) => setPublished(e.target.checked)}
-            className="h-4 w-4"
+            className="h-4 w-4 accent-[#C86432]"
           />
-          Publish bundle in store
+          Published on storefront
         </label>
 
-        {error ? (
-          <p className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C]">
-            {error}
-          </p>
-        ) : null}
+        <div className="flex justify-end gap-2 pt-2">
+          <Button type="button" variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="button" variant="accent" disabled={saving} onClick={handleSave}>
+            {saving ? 'Saving...' : 'Save bundle'}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
 
-        <div className="flex justify-end gap-3 border-t border-[#E4E1DA] pt-4">
+interface CategoryFormModalProps {
+  open: boolean;
+  category: CategoryRecord | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}
+
+function CategoryFormModal({ open, category, onClose, onSaved }: CategoryFormModalProps) {
+  const [saving, setSaving] = useState(false);
+  const {
+    register,
+    handleSubmit,
+    reset,
+    formState: { errors },
+  } = useForm<CategoryFormValues>({
+    resolver: zodResolver(categorySchema) as never,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    if (category) {
+      reset({
+        name: category.name,
+        slug: category.slug,
+        description: category.description,
+        accentColor: category.accentColor,
+        sortOrder: category.sortOrder,
+      });
+    } else {
+      reset({
+        name: '',
+        slug: '',
+        description: '',
+        accentColor: '#C86432',
+        sortOrder: 1,
+      });
+    }
+  }, [open, category, reset]);
+
+  const onSubmit = async (values: CategoryFormValues) => {
+    setSaving(true);
+    try {
+      const id = category ? category.id : values.slug || slugify(values.name);
+      await saveCategory(id, values, !category);
+      await onSaved();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title={category ? 'Edit category' : 'New category'}
+      maxWidthClass="max-w-md"
+    >
+      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4 p-6">
+        <div className="space-y-1.5">
+          <Label htmlFor="cat-name">Name</Label>
+          <Input id="cat-name" {...register('name')} />
+          {errors.name ? <p className="text-xs text-[#DC2626]">{errors.name.message}</p> : null}
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="cat-slug">Slug</Label>
+          <Input id="cat-slug" {...register('slug')} className="font-mono text-xs" />
+          {errors.slug ? <p className="text-xs text-[#DC2626]">{errors.slug.message}</p> : null}
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="cat-desc">Description</Label>
+          <Textarea id="cat-desc" {...register('description')} rows={3} />
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="cat-color">Accent color</Label>
+            <Input id="cat-color" {...register('accentColor')} className="font-mono text-xs" />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="cat-order">Sort order</Label>
+            <Input id="cat-order" type="number" {...register('sortOrder')} />
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 pt-2">
           <Button type="button" variant="outline" onClick={onClose}>
             Cancel
           </Button>
           <Button type="submit" variant="accent" disabled={saving}>
-            {saving ? 'Saving...' : 'Save bundle'}
+            {saving ? 'Saving...' : 'Save'}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+interface CouponFormModalProps {
+  open: boolean;
+  coupon: CouponRecord | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}
+
+function CouponFormModal({ open, coupon, onClose, onSaved }: CouponFormModalProps) {
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const {
+    register,
+    handleSubmit,
+    reset,
+    formState: { errors },
+  } = useForm<CouponFormValues>({
+    resolver: zodResolver(couponSchema) as never,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    setFormError(null);
+    if (coupon) {
+      reset({
+        code: coupon.code,
+        discountType: coupon.discountType,
+        discountValue: coupon.discountValue,
+        minOrderInr: coupon.minOrderInr,
+        active: coupon.active,
+        description: coupon.description,
+      });
+    } else {
+      reset({
+        code: '',
+        discountType: 'percent',
+        discountValue: 10,
+        minOrderInr: 400,
+        active: true,
+        description: '',
+      });
+    }
+  }, [open, coupon, reset]);
+
+  const onSubmit = async (values: CouponFormValues) => {
+    setSaving(true);
+    setFormError(null);
+    try {
+      await saveCoupon(values, !coupon);
+      await onSaved();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to save coupon.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title={coupon ? `Edit coupon ${coupon.code}` : 'New coupon'}
+      maxWidthClass="max-w-md"
+    >
+      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4 p-6">
+        {formError ? (
+          <p className="rounded-lg bg-[#FEF2F2] px-3 py-2 text-xs text-[#DC2626]">{formError}</p>
+        ) : null}
+        <div className="space-y-1.5">
+          <Label htmlFor="cpn-code">Code</Label>
+          <Input
+            id="cpn-code"
+            {...register('code')}
+            disabled={Boolean(coupon)}
+            className="font-mono uppercase"
+            placeholder="WELCOME10"
+          />
+          {errors.code ? <p className="text-xs text-[#DC2626]">{errors.code.message}</p> : null}
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="cpn-type">Type</Label>
+            <select
+              id="cpn-type"
+              {...register('discountType')}
+              className="flex min-h-[44px] w-full rounded-lg border border-[#DDD9D0] bg-white px-3 text-sm"
+            >
+              <option value="percent">Percent (%)</option>
+              <option value="fixed">Fixed (₹)</option>
+            </select>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="cpn-val">Value</Label>
+            <Input id="cpn-val" type="number" {...register('discountValue')} />
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="cpn-min">Minimum order (INR)</Label>
+          <Input id="cpn-min" type="number" {...register('minOrderInr')} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="cpn-desc">Description</Label>
+          <Input id="cpn-desc" {...register('description')} placeholder="10% off orders ₹400+" />
+          {errors.description ? (
+            <p className="text-xs text-[#DC2626]">{errors.description.message}</p>
+          ) : null}
+        </div>
+        <label className="flex items-center gap-2 text-sm text-[#1C1B19] cursor-pointer">
+          <input type="checkbox" {...register('active')} className="h-4 w-4 accent-[#C86432]" />
+          Active
+        </label>
+        <div className="flex justify-end gap-2 pt-2">
+          <Button type="button" variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" variant="accent" disabled={saving}>
+            {saving ? 'Saving...' : 'Save coupon'}
           </Button>
         </div>
       </form>
@@ -1659,26 +2165,14 @@ function BundleFormModal({
 }
 
 function StudioSettingsView({
-  coupons,
-  onAddCoupon,
-  onEditCoupon,
-  onDeleteCoupon,
   onSavedSettings,
 }: {
-  coupons: CouponRecord[];
-  onAddCoupon: () => void;
-  onEditCoupon: (c: CouponRecord) => void;
-  onDeleteCoupon: (code: string) => Promise<void>;
   onSavedSettings: () => Promise<void>;
 }) {
+  const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
-  const {
-    register,
-    handleSubmit,
-    reset,
-    formState: { isSubmitting },
-  } = useForm<StoreSettingsFormValues>({
-    resolver: zodResolver(storeSettingsSchema),
+  const { register, handleSubmit, reset } = useForm<StoreSettingsFormValues>({
+    resolver: zodResolver(storeSettingsSchema) as never,
     defaultValues: {
       announcementEnabled: true,
       announcementText: '',
@@ -1696,312 +2190,64 @@ function StudioSettingsView({
     );
   }, [reset]);
 
-  const onSave = async (values: StoreSettingsFormValues) => {
-    await saveStoreSettings(values);
-    await onSavedSettings();
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2500);
+  const onSubmit = async (values: StoreSettingsFormValues) => {
+    setSaving(true);
+    setSavedNotice(false);
+    try {
+      await saveStoreSettings(values);
+      await onSavedSettings();
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 3000);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div className="max-w-3xl space-y-8">
-      <form
-        onSubmit={handleSubmit(onSave)}
-        className="space-y-4 rounded-xl border border-[#E4E1DA] bg-white p-6"
-      >
-        <h2 className="text-base font-semibold text-[#1C1B19]">Storefront settings</h2>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input type="checkbox" {...register('announcementEnabled')} className="h-4 w-4" />
-          Show top announcement bar
-        </label>
-        <div className="space-y-1.5">
-          <Label htmlFor="set-ann">Announcement text</Label>
-          <Input id="set-ann" {...register('announcementText')} />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="set-email">Support email</Label>
-          <Input id="set-email" type="email" {...register('supportEmail')} />
-        </div>
-        <div className="flex items-center gap-3">
-          <Button type="submit" variant="accent" disabled={isSubmitting}>
-            {isSubmitting ? 'Saving...' : 'Save settings'}
-          </Button>
-          {savedNotice ? (
-            <span className="text-xs font-medium text-[#2D6A4F]">Saved</span>
-          ) : null}
-        </div>
-      </form>
-
-      <div className="space-y-4 rounded-xl border border-[#E4E1DA] bg-white p-6">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-[#1C1B19]">Discount coupons</h2>
-          <Button size="sm" variant="outline" onClick={onAddCoupon}>
-            <Plus className="h-3.5 w-3.5" />
-            New coupon
-          </Button>
-        </div>
-
-        {coupons.length === 0 ? (
-          <p className="text-sm text-[#575550]">No custom coupons in Firestore yet.</p>
-        ) : (
-          <div className="divide-y divide-[#ECE9E2]">
-            {coupons.map((c) => (
-              <div key={c.code} className="flex items-center justify-between py-3 text-sm">
-                <div>
-                  <p className="font-mono font-semibold text-[#1C1B19]">
-                    {c.code}{' '}
-                    <span className="font-sans text-xs font-normal text-[#575550]">
-                      ({c.active ? 'Active' : 'Inactive'})
-                    </span>
-                  </p>
-                  <p className="text-xs text-[#575550]">{c.description}</p>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onEditCoupon(c)}
-                    className="rounded-md p-2 text-[#575550] hover:bg-[#F3F0EA] cursor-pointer"
-                  >
-                    <Pencil className="h-4 w-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteCoupon(c.code)}
-                    className="rounded-md p-2 text-[#575550] hover:bg-[#FEF2F2] hover:text-[#DC2626] cursor-pointer"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+    <form
+      onSubmit={handleSubmit(onSubmit)}
+      className="max-w-2xl space-y-5 rounded-xl border border-[#E4E1DA] bg-white p-6"
+    >
+      <div>
+        <h2 className="text-base font-semibold text-[#1C1B19]">Announcement bar &amp; support</h2>
+        <p className="text-xs text-[#575550]">
+          Controls the slim top promo banner and customer support email on Food Nest.
+        </p>
       </div>
-    </div>
+
+      <label className="flex items-center gap-2 text-sm text-[#1C1B19] cursor-pointer">
+        <input
+          type="checkbox"
+          {...register('announcementEnabled')}
+          className="h-4 w-4 accent-[#C86432]"
+        />
+        Show top announcement bar
+      </label>
+
+      <div className="space-y-1.5">
+        <Label htmlFor="set-text">Announcement text</Label>
+        <Input
+          id="set-text"
+          {...register('announcementText')}
+          placeholder="Use code WELCOME10 for 10% off your first digital book or bundle."
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor="set-email">Support email</Label>
+        <Input id="set-email" type="email" {...register('supportEmail')} />
+      </div>
+
+      <div className="flex items-center justify-between pt-2">
+        {savedNotice ? (
+          <span className="text-xs font-medium text-[#166534]">Settings saved.</span>
+        ) : (
+          <span />
+        )}
+        <Button type="submit" variant="accent" disabled={saving}>
+          {saving ? 'Saving...' : 'Save settings'}
+        </Button>
+      </div>
+    </form>
   );
-}
-
-function CategoryFormModal({
-  open,
-  category,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  category: CategoryRecord | null;
-  onClose: () => void;
-  onSaved: () => Promise<void>;
-}) {
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  const {
-    register,
-    handleSubmit,
-    reset,
-    setValue,
-    formState: { errors },
-  } = useForm<CategoryFormValues>({
-    resolver: zodResolver(categorySchema) as never,
-    defaultValues: {
-      name: '',
-      slug: '',
-      description: '',
-      accentColor: '#C86432',
-      sortOrder: 1,
-    },
-  });
-
-  useEffect(() => {
-    if (open) {
-      reset({
-        name: category?.name || '',
-        slug: category?.slug || '',
-        description: category?.description || '',
-        accentColor: category?.accentColor || '#C86432',
-        sortOrder: category?.sortOrder ?? 1,
-      });
-      setFormError(null);
-    }
-  }, [open, category, reset]);
-
-  const onSubmit = async (values: CategoryFormValues) => {
-    setSaving(true);
-    setFormError(null);
-    try {
-      await saveCategory(category?.id || values.slug, values, !category);
-      await onSaved();
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to save category.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={category ? `Edit ${category.name}` : 'New category'}
-      maxWidthClass="max-w-lg"
-    >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4 p-6">
-        <div className="space-y-1.5">
-          <Label htmlFor="cat-name">Category name</Label>
-          <Input
-            id="cat-name"
-            {...register('name')}
-            onChange={(e) => {
-              register('name').onChange(e);
-              if (!category) setValue('slug', slugify(e.target.value));
-            }}
-          />
-          {errors.name ? <p className="text-xs text-[#DC2626]">{errors.name.message}</p> : null}
-        </div>
-        <div className="grid grid-cols-2 gap-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="cat-slug">Slug</Label>
-            <Input id="cat-slug" {...register('slug')} disabled={Boolean(category)} />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="cat-order">Sort order</Label>
-            <Input id="cat-order" type="number" {...register('sortOrder')} />
-          </div>
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="cat-color">Accent color (hex)</Label>
-          <Input id="cat-color" {...register('accentColor')} />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="cat-desc">Description</Label>
-          <Textarea id="cat-desc" rows={3} {...register('description')} />
-        </div>
-        {formError ? <p className="text-xs text-[#DC2626]">{formError}</p> : null}
-        <div className="flex justify-end gap-3 border-t border-[#E4E1DA] pt-4">
-          <Button type="button" variant="outline" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button type="submit" variant="accent" disabled={saving}>
-            {saving ? 'Saving...' : 'Save category'}
-          </Button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-
-function CouponFormModal({
-  open,
-  coupon,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  coupon: CouponRecord | null;
-  onClose: () => void;
-  onSaved: () => Promise<void>;
-}) {
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const { register, handleSubmit, reset } = useForm<CouponFormValues>({
-    resolver: zodResolver(couponSchema) as never,
-    defaultValues: {
-      code: '',
-      discountType: 'percent',
-      discountValue: 10,
-      minOrderInr: 400,
-      active: true,
-      description: '',
-    },
-  });
-
-  useEffect(() => {
-    if (open) {
-      reset({
-        code: coupon?.code || '',
-        discountType: coupon?.discountType || 'percent',
-        discountValue: coupon?.discountValue ?? 10,
-        minOrderInr: coupon?.minOrderInr ?? 400,
-        active: coupon?.active ?? true,
-        description: coupon?.description || '',
-      });
-      setError(null);
-    }
-  }, [open, coupon, reset]);
-
-  const onSubmit = async (values: CouponFormValues) => {
-    setSaving(true);
-    setError(null);
-    try {
-      await saveCoupon(values, !coupon);
-      await onSaved();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save coupon.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={coupon ? `Edit ${coupon.code}` : 'New coupon'}
-      maxWidthClass="max-w-md"
-    >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4 p-6">
-        <div className="space-y-1.5">
-          <Label htmlFor="cp-code">Code</Label>
-          <Input id="cp-code" {...register('code')} disabled={Boolean(coupon)} className="uppercase" />
-        </div>
-        <div className="grid grid-cols-2 gap-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="cp-type">Discount type</Label>
-            <select
-              id="cp-type"
-              {...register('discountType')}
-              className="flex min-h-[44px] w-full rounded-lg border border-[#DDD9D0] bg-white px-3 text-sm"
-            >
-              <option value="percent">Percentage (%)</option>
-              <option value="fixed">Fixed (INR)</option>
-            </select>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="cp-val">Value</Label>
-            <Input id="cp-val" type="number" {...register('discountValue')} />
-          </div>
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="cp-min">Minimum order (INR)</Label>
-          <Input id="cp-min" type="number" {...register('minOrderInr')} />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="cp-desc">Description</Label>
-          <Input id="cp-desc" {...register('description')} />
-        </div>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input type="checkbox" {...register('active')} className="h-4 w-4" />
-          Active
-        </label>
-        {error ? <p className="text-xs text-[#DC2626]">{error}</p> : null}
-        <div className="flex justify-end gap-3 border-t border-[#E4E1DA] pt-4">
-          <Button type="button" variant="outline" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button type="submit" variant="accent" disabled={saving}>
-            {saving ? 'Saving...' : 'Save coupon'}
-          </Button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read file.'));
-    reader.readAsDataURL(file);
-  });
 }

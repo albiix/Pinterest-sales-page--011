@@ -8,6 +8,14 @@ import PDFDocument from 'pdfkit';
 import { z } from 'zod';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import { DEFAULT_COUPONS, DEFAULT_PRODUCTS } from './src/data/seedCatalog.ts';
+import {
+  computeCartMinorTotals,
+  isSupportedCurrency,
+  mapCountryToCurrency,
+  normalizeCurrencyCode,
+  SUPPORTED_CURRENCY_CODES,
+  type CurrencyCode,
+} from './src/lib/currency.ts';
 
 dotenv.config();
 
@@ -72,6 +80,172 @@ function getRazorpayCredentials(): { keyId: string; keySecret: string } | null {
   return { keyId, keySecret };
 }
 
+const FX_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const GEO_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+const UNSUPPORTED_CURRENCY_TTL_MS = 60 * 60 * 1000;
+
+interface FxCacheEntry {
+  rates: Partial<Record<CurrencyCode, number>>;
+  source: 'live' | 'fallback';
+  fetchedAt: number;
+}
+
+let fxCache: FxCacheEntry | null = null;
+const geoCache = new Map<string, { country: string | null; expiresAt: number }>();
+const unsupportedCheckoutCurrencies = new Map<CurrencyCode, number>();
+
+function getConfiguredCheckoutCurrencies(): {
+  currencies: CurrencyCode[];
+  explicit: boolean;
+} {
+  const raw = process.env.RAZORPAY_ENABLED_CURRENCIES?.trim() || '';
+  if (!raw) {
+    return { currencies: [...SUPPORTED_CURRENCY_CODES], explicit: false };
+  }
+  const parsed = raw
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter((s): s is CurrencyCode => isSupportedCurrency(s));
+  const unique = new Set<CurrencyCode>(['INR', ...parsed]);
+  return { currencies: Array.from(unique), explicit: true };
+}
+
+function pruneExpiredUnsupportedCurrencies() {
+  const now = Date.now();
+  for (const [code, expiresAt] of unsupportedCheckoutCurrencies.entries()) {
+    if (expiresAt <= now) {
+      unsupportedCheckoutCurrencies.delete(code);
+    }
+  }
+}
+
+function getSupportedCheckoutCurrencies(): CurrencyCode[] {
+  pruneExpiredUnsupportedCurrencies();
+  const { currencies } = getConfiguredCheckoutCurrencies();
+  return currencies.filter((c) => c === 'INR' || !unsupportedCheckoutCurrencies.has(c));
+}
+
+function markCheckoutCurrencyUnsupported(code: CurrencyCode) {
+  if (code === 'INR') return;
+  unsupportedCheckoutCurrencies.set(code, Date.now() + UNSUPPORTED_CURRENCY_TTL_MS);
+}
+
+async function fetchLiveInrRates(): Promise<{
+  rates: Partial<Record<CurrencyCode, number>>;
+  source: 'live' | 'fallback';
+}> {
+  const now = Date.now();
+  if (fxCache && fxCache.source === 'live' && now - fxCache.fetchedAt < FX_CACHE_TTL_MS) {
+    return { rates: fxCache.rates, source: fxCache.source };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch('https://open.er-api.com/v6/latest/INR', {
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`FX HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      result?: string;
+      rates?: Record<string, number>;
+    };
+    if (data.result !== 'success' || !data.rates || typeof data.rates !== 'object') {
+      throw new Error('Unexpected FX response');
+    }
+
+    const filtered: Partial<Record<CurrencyCode, number>> = { INR: 1 };
+    for (const code of SUPPORTED_CURRENCY_CODES) {
+      if (code === 'INR') continue;
+      const val = Number(data.rates[code]);
+      if (Number.isFinite(val) && val > 0) {
+        filtered[code] = val;
+      }
+    }
+
+    fxCache = { rates: filtered, source: 'live', fetchedAt: now };
+    return { rates: filtered, source: 'live' };
+  } catch {
+    if (fxCache && fxCache.source === 'live') {
+      return { rates: fxCache.rates, source: 'live' };
+    }
+    return { rates: { INR: 1 }, source: 'fallback' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isPrivateOrLocalIp(ip: string): boolean {
+  if (!ip) return true;
+  if (ip === '::1' || ip === 'localhost' || ip === '0.0.0.0') return true;
+  if (ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.')) return true;
+  if (ip.startsWith('169.254.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) return true;
+  const lower = ip.toLowerCase();
+  if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) return true;
+  return false;
+}
+
+function extractClientIp(req: express.Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  const firstForwarded = Array.isArray(xff)
+    ? xff[0]
+    : typeof xff === 'string'
+      ? xff.split(',')[0]
+      : '';
+  const raw = (firstForwarded || req.socket.remoteAddress || '').trim();
+  return raw.replace(/^::ffff:/i, '');
+}
+
+async function detectCountryFromRequest(req: express.Request): Promise<string | null> {
+  const headerKeys = [
+    'cf-ipcountry',
+    'x-appengine-country',
+    'x-vercel-ip-country',
+    'x-country-code',
+  ];
+  for (const key of headerKeys) {
+    const val = req.headers[key];
+    const cc = (Array.isArray(val) ? val[0] : val || '').trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX' && cc !== 'ZZ' && cc !== 'T1') {
+      return cc;
+    }
+  }
+
+  const ip = extractClientIp(req);
+  if (isPrivateOrLocalIp(ip)) return null;
+
+  const cached = geoCache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.country;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { success?: boolean; country_code?: string };
+    const cc =
+      data.success !== false && typeof data.country_code === 'string'
+        ? data.country_code.trim().toUpperCase()
+        : '';
+    const country = /^[A-Z]{2}$/.test(cc) ? cc : null;
+    if (geoCache.size >= 500) {
+      const oldestKey = geoCache.keys().next().value;
+      if (oldestKey) geoCache.delete(oldestKey);
+    }
+    geoCache.set(ip, { country, expiresAt: Date.now() + GEO_CACHE_TTL_MS });
+    return country;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function safeCompareHex(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -130,7 +304,10 @@ function decodeFirestoreValue(val: Record<string, unknown>): unknown {
   return null;
 }
 
-function decodeFirestoreDoc(docJson: { name?: string; fields?: Record<string, Record<string, unknown>> }): Record<string, unknown> | null {
+function decodeFirestoreDoc(docJson: {
+  name?: string;
+  fields?: Record<string, Record<string, unknown>>;
+}): Record<string, unknown> | null {
   if (!docJson.fields) return null;
   const out: Record<string, unknown> = {};
   if (docJson.name) {
@@ -223,9 +400,7 @@ async function resolveProductById(productId: string, idToken?: string): Promise<
 
   const fallback = DEFAULT_PRODUCTS.find((p) => p.id === productId);
   if (!fallback) return null;
-  return {
-    ...fallback,
-  };
+  return { ...fallback };
 }
 
 async function resolveCouponByCode(codeRaw: string, idToken?: string): Promise<ResolvedCoupon | null> {
@@ -259,6 +434,7 @@ function calculateDiscountInr(subtotalInr: number, coupon: ResolvedCoupon | null
 const couponCheckSchema = z.object({
   productIds: z.array(z.string().trim().min(1).max(128)).min(1).max(20),
   couponCode: z.string().trim().max(32),
+  currency: z.string().trim().max(8).optional(),
 });
 
 const createOrderRequestSchema = z.object({
@@ -266,6 +442,7 @@ const createOrderRequestSchema = z.object({
   couponCode: z.string().trim().max(32).optional().default(''),
   customerName: z.string().trim().min(1).max(100),
   customerEmail: z.string().trim().email().max(160),
+  currency: z.string().trim().max(8).optional(),
 });
 
 const verifyPaymentSchema = z.object({
@@ -421,13 +598,13 @@ function streamGeneratedPdf(
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '40mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'food-nest' });
   });
 
-  // Publicly serve uploaded cover & preview images (PDFs stay in PRIVATE_PDF_DIR)
   app.get('/uploads/:fileName', (req, res) => {
     const requested = path.basename(req.params.fileName);
     const resolved = path.resolve(PUBLIC_UPLOAD_DIR, requested);
@@ -438,16 +615,39 @@ async function startServer() {
     res.sendFile(resolved);
   });
 
+  app.get('/api/currency/context', async (req, res) => {
+    const [fx, detectedCountry] = await Promise.all([
+      fetchLiveInrRates(),
+      detectCountryFromRequest(req),
+    ]);
+    const rawDetected = mapCountryToCurrency(detectedCountry);
+    const detectedCurrency: CurrencyCode =
+      rawDetected !== 'INR' && !(fx.rates[rawDetected] && fx.rates[rawDetected]! > 0)
+        ? 'INR'
+        : rawDetected;
+    const { explicit } = getConfiguredCheckoutCurrencies();
+    res.json({
+      detectedCountry,
+      detectedCurrency,
+      rates: fx.rates,
+      ratesSource: fx.source,
+      supportedCheckoutCurrencies: getSupportedCheckoutCurrencies(),
+      explicitCurrencyRestrictions: explicit,
+    });
+  });
+
   app.get('/api/razorpay/config', (_req, res) => {
     const creds = getRazorpayCredentials();
+    const { explicit } = getConfiguredCheckoutCurrencies();
     res.json({
       mode: creds ? 'razorpay' : 'razorpay_test',
       keyId: creds ? creds.keyId : null,
       currency: 'INR',
+      supportedCheckoutCurrencies: getSupportedCheckoutCurrencies(),
+      explicitCurrencyRestrictions: explicit,
     });
   });
 
-  // Server-side coupon validation & subtotal recalculation
   app.post('/api/coupons/validate', async (req, res) => {
     const parsed = couponCheckSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -456,15 +656,18 @@ async function startServer() {
     }
 
     const user = await verifyFirebaseBearer(req);
-    const products = await Promise.all(
-      parsed.data.productIds.map((id) => resolveProductById(id, user?.idToken))
-    );
+    const [products, fx] = await Promise.all([
+      Promise.all(parsed.data.productIds.map((id) => resolveProductById(id, user?.idToken))),
+      fetchLiveInrRates(),
+    ]);
     if (products.some((p) => !p || !p.published)) {
       res.status(400).json({ valid: false, error: 'One or more cart items are unavailable.' });
       return;
     }
 
-    const subtotalInr = products.reduce((sum, p) => sum + (p?.priceInr || 0), 0);
+    const validProducts = products.filter((p): p is ResolvedProduct => Boolean(p));
+    const itemPricesInr = validProducts.map((p) => p.priceInr);
+    const subtotalInr = itemPricesInr.reduce((sum, p) => sum + p, 0);
     const coupon = await resolveCouponByCode(parsed.data.couponCode, user?.idToken);
     if (!coupon || !coupon.active) {
       res.status(404).json({ valid: false, error: 'Coupon code not found or inactive.' });
@@ -478,18 +681,38 @@ async function startServer() {
       return;
     }
 
+    const requestedCurrency = normalizeCurrencyCode(parsed.data.currency);
+    const rate = requestedCurrency === 'INR' ? 1 : fx.rates[requestedCurrency];
+    const effectiveCurrency: CurrencyCode =
+      requestedCurrency !== 'INR' && !(rate && rate > 0) ? 'INR' : requestedCurrency;
+    const effectiveRate = effectiveCurrency === 'INR' ? 1 : rate!;
+
     const discountInr = calculateDiscountInr(subtotalInr, coupon);
+    const totals = computeCartMinorTotals({
+      itemPricesInr,
+      currency: effectiveCurrency,
+      rate: effectiveRate,
+      coupon,
+    });
+
     res.json({
       valid: true,
       code: coupon.code,
       description: coupon.description,
+      discountType: coupon.discountType,
+      discountValue: coupon.discountValue,
+      currency: effectiveCurrency,
+      exchangeRate: effectiveRate,
+      itemMajors: totals.itemMajors,
+      subtotalMinor: totals.subtotalMinor,
+      discountMinor: totals.discountMinor,
+      totalMinor: totals.totalMinor,
       subtotalInr,
       discountInr,
       totalInr: Math.max(0, subtotalInr - discountInr),
     });
   });
 
-  // Server-side price recalculation + Razorpay order creation (Guest checkout with email)
   app.post('/api/razorpay/create-order', async (req, res) => {
     const parsed = createOrderRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -511,7 +734,6 @@ async function startServer() {
       return;
     }
 
-    // Prevent invalid overlap of a bundle and an eBook already included inside that bundle
     const bundleIncludedIds = new Set<string>();
     for (const p of validProducts) {
       if (p.productType === 'bundle') {
@@ -528,7 +750,8 @@ async function startServer() {
       return;
     }
 
-    const subtotalInr = validProducts.reduce((sum, p) => sum + p.priceInr, 0);
+    const itemPricesInr = validProducts.map((p) => p.priceInr);
+    const subtotalInr = itemPricesInr.reduce((sum, p) => sum + p, 0);
     let appliedCoupon: ResolvedCoupon | null = null;
     if (parsed.data.couponCode.trim()) {
       const candidate = await resolveCouponByCode(parsed.data.couponCode, user?.idToken);
@@ -547,11 +770,47 @@ async function startServer() {
 
     const discountInr = calculateDiscountInr(subtotalInr, appliedCoupon);
     const totalInr = Math.max(0, subtotalInr - discountInr);
-    const amountPaise = totalInr * 100;
+
+    const requestedCurrency = normalizeCurrencyCode(parsed.data.currency);
+    const fx = requestedCurrency === 'INR' ? { rates: { INR: 1 }, source: 'live' as const } : await fetchLiveInrRates();
+    const rate = requestedCurrency === 'INR' ? 1 : fx.rates[requestedCurrency];
+
+    if (requestedCurrency !== 'INR' && !(rate && rate > 0)) {
+      res.status(409).json({
+        code: 'CURRENCY_NOT_SUPPORTED',
+        error: `Live exchange rate for ${requestedCurrency} is temporarily unavailable. You can complete your order securely in INR (₹${totalInr}).`,
+        unsupportedCurrency: requestedCurrency,
+        fallbackCurrency: 'INR',
+        fallbackTotalInr: totalInr,
+      });
+      return;
+    }
+
+    const allowedCheckout = getSupportedCheckoutCurrencies();
+    if (requestedCurrency !== 'INR' && !allowedCheckout.includes(requestedCurrency)) {
+      res.status(409).json({
+        code: 'CURRENCY_NOT_SUPPORTED',
+        error: `International checkout in ${requestedCurrency} is not currently enabled on this merchant account. You can complete your order securely in INR (₹${totalInr}).`,
+        unsupportedCurrency: requestedCurrency,
+        fallbackCurrency: 'INR',
+        fallbackTotalInr: totalInr,
+      });
+      return;
+    }
+
+    const effectiveCurrency: CurrencyCode = requestedCurrency;
+    const effectiveRate = effectiveCurrency === 'INR' ? 1 : rate!;
+    const totals = computeCartMinorTotals({
+      itemPricesInr,
+      currency: effectiveCurrency,
+      rate: effectiveRate,
+      coupon: appliedCoupon,
+    });
+
     const receipt = `FN-${Date.now().toString(36).toUpperCase()}`;
     const creds = getRazorpayCredentials();
 
-    if (creds && amountPaise > 0) {
+    if (creds && totals.totalMinor > 0) {
       try {
         const authHeader = Buffer.from(`${creds.keyId}:${creds.keySecret}`).toString('base64');
         const rpResponse = await fetch('https://api.razorpay.com/v1/orders', {
@@ -561,18 +820,45 @@ async function startServer() {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            amount: amountPaise,
-            currency: 'INR',
+            amount: totals.totalMinor,
+            currency: effectiveCurrency,
             receipt,
             notes: {
               customerName: parsed.data.customerName,
               customerEmail: parsed.data.customerEmail,
               couponCode: appliedCoupon?.code || '',
+              displayCurrency: effectiveCurrency,
+              baseTotalInr: String(totalInr),
             },
           }),
         });
 
         if (!rpResponse.ok) {
+          const errBody = (await rpResponse.json().catch(() => null)) as {
+            error?: { description?: string; reason?: string; code?: string };
+          } | null;
+          const desc = (errBody?.error?.description || '').toLowerCase();
+          const isForeignRejection =
+            effectiveCurrency !== 'INR' &&
+            (rpResponse.status === 400 ||
+              rpResponse.status === 403 ||
+              rpResponse.status === 422 ||
+              desc.includes('currency') ||
+              desc.includes('international') ||
+              desc.includes('not supported'));
+
+          if (isForeignRejection) {
+            markCheckoutCurrencyUnsupported(effectiveCurrency);
+            res.status(409).json({
+              code: 'CURRENCY_NOT_SUPPORTED',
+              error: `International checkout in ${effectiveCurrency} is not currently enabled on this merchant account. You can complete your order securely in INR (₹${totalInr}).`,
+              unsupportedCurrency: effectiveCurrency,
+              fallbackCurrency: 'INR',
+              fallbackTotalInr: totalInr,
+            });
+            return;
+          }
+
           res.status(502).json({ error: 'Unable to initialize Razorpay order.' });
           return;
         }
@@ -583,12 +869,23 @@ async function startServer() {
           currency: string;
         };
 
+        const chargedCurrency = normalizeCurrencyCode(rpOrder.currency);
+        if (chargedCurrency !== effectiveCurrency || rpOrder.amount !== totals.totalMinor) {
+          res.status(502).json({ error: 'Payment amount verification mismatch.' });
+          return;
+        }
+
         const quoteToken = signPayloadToken({
           customerName: parsed.data.customerName,
           customerEmail: parsed.data.customerEmail,
           orderId: rpOrder.id,
           productIds: validProducts.map((p) => p.id),
           itemTitles: validProducts.map((p) => p.title),
+          currency: chargedCurrency,
+          exchangeRate: effectiveRate,
+          subtotalMinor: totals.subtotalMinor,
+          discountMinor: totals.discountMinor,
+          totalMinor: rpOrder.amount,
           subtotalInr,
           discountInr,
           couponCode: appliedCoupon?.code || '',
@@ -601,7 +898,11 @@ async function startServer() {
           keyId: creds.keyId,
           orderId: rpOrder.id,
           amount: rpOrder.amount,
-          currency: rpOrder.currency,
+          currency: chargedCurrency,
+          exchangeRate: effectiveRate,
+          subtotalMinor: totals.subtotalMinor,
+          discountMinor: totals.discountMinor,
+          totalMinor: rpOrder.amount,
           subtotalInr,
           discountInr,
           couponCode: appliedCoupon?.code || '',
@@ -628,6 +929,11 @@ async function startServer() {
       orderId: sandboxOrderId,
       productIds: validProducts.map((p) => p.id),
       itemTitles: validProducts.map((p) => p.title),
+      currency: effectiveCurrency,
+      exchangeRate: effectiveRate,
+      subtotalMinor: totals.subtotalMinor,
+      discountMinor: totals.discountMinor,
+      totalMinor: totals.totalMinor,
       subtotalInr,
       discountInr,
       couponCode: appliedCoupon?.code || '',
@@ -639,8 +945,12 @@ async function startServer() {
       mode: 'razorpay_test',
       keyId: null,
       orderId: sandboxOrderId,
-      amount: amountPaise,
-      currency: 'INR',
+      amount: totals.totalMinor,
+      currency: effectiveCurrency,
+      exchangeRate: effectiveRate,
+      subtotalMinor: totals.subtotalMinor,
+      discountMinor: totals.discountMinor,
+      totalMinor: totals.totalMinor,
       subtotalInr,
       discountInr,
       couponCode: appliedCoupon?.code || '',
@@ -665,6 +975,11 @@ async function startServer() {
       orderId: string;
       productIds: string[];
       itemTitles: string[];
+      currency?: CurrencyCode;
+      exchangeRate?: number;
+      subtotalMinor?: number;
+      discountMinor?: number;
+      totalMinor?: number;
       subtotalInr: number;
       discountInr: number;
       couponCode: string;
@@ -692,6 +1007,10 @@ async function startServer() {
         return;
       }
     } else {
+      if (creds && quote.totalInr > 0) {
+        res.status(400).json({ verified: false, error: 'Live Razorpay verification required for paid orders.' });
+        return;
+      }
       const expected = crypto
         .createHmac('sha256', getSigningSecret())
         .update(`${razorpay_order_id}|${razorpay_payment_id}`)
@@ -702,18 +1021,28 @@ async function startServer() {
       }
     }
 
+    const chargedCurrency = normalizeCurrencyCode(quote.currency || 'INR');
+    const chargedTotalMinor =
+      typeof quote.totalMinor === 'number' ? quote.totalMinor : quote.totalInr * 100;
+    const chargedSubtotalMinor =
+      typeof quote.subtotalMinor === 'number' ? quote.subtotalMinor : quote.subtotalInr * 100;
+    const chargedDiscountMinor =
+      typeof quote.discountMinor === 'number' ? quote.discountMinor : quote.discountInr * 100;
+
     const orderNumber = `FN-${new Date().getFullYear()}-${crypto.randomInt(1000, 9999)}`;
     const receiptToken = signPayloadToken({
+      verified: true,
       orderNumber,
       customerName: quote.customerName,
       customerEmail: quote.customerEmail,
       productIds: quote.productIds,
+      currency: chargedCurrency,
+      chargedAmountMinor: chargedTotalMinor,
       razorpayOrderId: razorpay_order_id,
       razorpayPaymentId: razorpay_payment_id,
       exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
     });
 
-    // Expand purchased bundles to individual downloadable PDFs and send email if configured
     const resolvedItems = await Promise.all(quote.productIds.map((pid) => resolveProductById(pid)));
     const deliverableMap = new Map<string, ResolvedProduct>();
     for (const item of resolvedItems) {
@@ -728,73 +1057,27 @@ async function startServer() {
       }
     }
 
-    const appBaseUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`).replace(/\/+$/, '');
-    const emailLinks = Array.from(deliverableMap.values()).map((book) => {
-      const dlToken = signPayloadToken({
-        buyerName: quote.customerName,
-        orderNumber,
-        productId: book.id,
-        fileName: book.fileName,
-        storagePdfKey: book.storagePdfKey,
-        exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
-      });
-      return {
-        title: book.title,
-        fileName: sanitizeFileName(book.fileName, '.pdf'),
-        url: `${appBaseUrl}/api/ebooks/signed-download?token=${encodeURIComponent(dlToken)}`,
-      };
-    });
+    const deliverableProductIds = Array.from(deliverableMap.keys());
 
-    let emailDeliveryStatus: 'sent' | 'not_configured' | 'failed' = 'not_configured';
-    const resendKey = process.env.RESEND_API_KEY?.trim();
-    if (resendKey) {
-      const fromAddress = process.env.EMAIL_FROM?.trim() || 'food nest. <onboarding@resend.dev>';
-      const esc = (s: string) =>
-        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-      const linksHtml = emailLinks
-        .map(
-          (l) =>
-            `<li style="margin-bottom:8px;"><strong>${esc(l.title)}</strong> — <a href="${l.url}">Download PDF (${esc(l.fileName)})</a></li>`
-        )
-        .join('');
-      try {
-        const emailRes = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: fromAddress,
-            to: [quote.customerEmail],
-            subject: `Your food nest. order ${orderNumber} — Digital cookbook downloads`,
-            html: `<div style="font-family:sans-serif;color:#1C1B19;max-width:560px;line-height:1.6;">
-              <h2 style="margin-bottom:4px;">food nest.</h2>
-              <p style="color:#575550;margin-top:0;">Thank you, ${esc(quote.customerName)}. Your order <strong>${esc(orderNumber)}</strong> is confirmed.</p>
-              <p>Download your digital cookbook PDFs using the links below (valid for 7 days):</p>
-              <ul>${linksHtml}</ul>
-              <p style="font-size:12px;color:#7A7770;">Total paid: ₹${quote.totalInr}</p>
-            </div>`,
-          }),
-        });
-        emailDeliveryStatus = emailRes.ok ? 'sent' : 'failed';
-      } catch {
-        emailDeliveryStatus = 'failed';
-      }
-    }
-
+    // Email sending is intentionally disabled for now.
+    // Customer email is collected and saved with the order for future communication.
     res.json({
       verified: true,
       orderNumber,
       receiptToken,
-      emailDeliveryStatus,
       customerName: quote.customerName,
       customerEmail: quote.customerEmail,
       paymentProvider: mode,
       razorpayOrderId: razorpay_order_id,
       razorpayPaymentId: razorpay_payment_id,
       productIds: quote.productIds,
+      deliverableProductIds,
       itemTitles: quote.itemTitles,
+      currency: chargedCurrency,
+      exchangeRate: quote.exchangeRate || 1,
+      subtotalMinor: chargedSubtotalMinor,
+      discountMinor: chargedDiscountMinor,
+      totalMinor: chargedTotalMinor,
       subtotalInr: quote.subtotalInr,
       discountInr: quote.discountInr,
       couponCode: quote.couponCode,
@@ -802,10 +1085,9 @@ async function startServer() {
     });
   });
 
-  // Private Admin PDF Upload
   app.post('/api/studio/upload-pdf', async (req, res) => {
     const user = await verifyFirebaseBearer(req);
-    if (!user || !user.emailVerified || user.email !== ADMIN_EMAIL) {
+    if (!user || !user.emailVerified || user.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
       res.status(403).json({ error: 'Administrator verification required.' });
       return;
     }
@@ -842,10 +1124,9 @@ async function startServer() {
     });
   });
 
-  // Admin Cover / Preview Image Upload
   app.post('/api/studio/upload-image', async (req, res) => {
     const user = await verifyFirebaseBearer(req);
-    if (!user || !user.emailVerified || user.email !== ADMIN_EMAIL) {
+    if (!user || !user.emailVerified || user.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
       res.status(403).json({ error: 'Administrator verification required.' });
       return;
     }
@@ -880,7 +1161,6 @@ async function startServer() {
     res.json({ url: `/uploads/${uniqueName}` });
   });
 
-  // Request an expiring signed download URL after verifying server-issued guest receipt token
   app.post('/api/ebooks/request-download', async (req, res) => {
     const parsed = requestDownloadSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -890,6 +1170,7 @@ async function startServer() {
 
     const { receiptToken, productId } = parsed.data;
     const receipt = verifyPayloadToken<{
+      verified?: boolean;
       orderNumber: string;
       customerName: string;
       customerEmail: string;
@@ -897,8 +1178,8 @@ async function startServer() {
       exp: number;
     }>(receiptToken);
 
-    if (!receipt || receipt.exp < Date.now()) {
-      res.status(403).json({ error: 'Order receipt is invalid or expired.' });
+    if (!receipt || receipt.verified !== true || receipt.exp < Date.now()) {
+      res.status(403).json({ error: 'Verified payment receipt is invalid or expired.' });
       return;
     }
 
@@ -944,7 +1225,6 @@ async function startServer() {
     });
   });
 
-  // Stream PDF from expiring signed token
   app.get('/api/ebooks/signed-download', async (req, res) => {
     const token = typeof req.query.token === 'string' ? req.query.token : '';
     const payload = verifyPayloadToken<{

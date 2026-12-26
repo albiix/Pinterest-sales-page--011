@@ -366,7 +366,7 @@ export const DEFAULT_PRODUCTS: ProductRecord[] = [
     slug: 'weekend-dinner-bundle',
     subtitle: 'Three complete recipe books for savory dinners, fresh pasta, and chocolate desserts.',
     description:
-      'Includes The Saffron Table, Coastal Citrus, and Midnight Cacao at a bundled price. All three individual PDF cookbooks unlock immediately in your account upon purchase.',
+      'Includes The Saffron Table, Coastal Citrus, and Midnight Cacao at a bundled price. All three individual PDF cookbooks unlock immediately after purchase and are sent to your email.',
     author: 'Food Nest Collection',
     productType: 'bundle',
     categoryId: 'seasonal-tables',
